@@ -35,6 +35,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 
+from chat import chat_bp, init_chat, notify_tag_realtime
 from oms import generate_order_no, init_oms, oms_bp, record_new_order_oms
 from rbac import init_rbac, login_limiter, rbac_bp, require_permission
 from realtime import broker
@@ -1441,15 +1442,33 @@ def school_portal():
     if request.method == "POST" and request.form.get("action") == "login":
         scode = request.form.get("school_code", "").strip().upper()
         passcode = request.form.get("passcode", "").strip()
-        school = conn.execute(
-            "SELECT * FROM schools WHERE UPPER(school_code) = ? AND passcode = ?", (scode, passcode)
-        ).fetchone()
-        if school:
-            session["school_id"] = school["id"]
-            conn.close()
-            return redirect(url_for("school_portal"))
+        rate_key = f"school_login:{request.remote_addr}:{scode}"
+        limited, retry_after = login_limiter.is_limited(rate_key)
+        if limited:
+            error = f"Too many login attempts. Wait {retry_after}s."
         else:
-            error = "Invalid School Code or Passcode."
+            school = conn.execute("SELECT * FROM schools WHERE UPPER(school_code) = ?", (scode,)).fetchone()
+            valid = False
+            if school:
+                stored = school["passcode"] or ""
+                if stored.startswith(("scrypt:", "pbkdf2:")):
+                    valid = check_password_hash(stored, passcode)
+                elif hmac.compare_digest(stored, passcode):
+                    valid = True
+                    # Transparently upgrade legacy plaintext school passcode to hash
+                    conn.execute(
+                        "UPDATE schools SET passcode = ? WHERE id = ?",
+                        (generate_password_hash(passcode), school["id"]),
+                    )
+                    conn.commit()
+            if school and valid:
+                login_limiter.reset(rate_key)
+                session["school_id"] = school["id"]
+                conn.close()
+                return redirect(url_for("school_portal"))
+            else:
+                login_limiter.record_failure(rate_key)
+                error = "Invalid School Code or Passcode."
 
     school_id = session.get("school_id")
     if school_id:
@@ -1484,6 +1503,16 @@ def school_portal():
                     ),
                 )
                 conn.commit()
+                notify_tag_realtime(
+                    tag_row,
+                    "finder.spot_alert",
+                    {
+                        "tag_code": tag_row["tag_code"],
+                        "finder_name": f"{sname} Reception",
+                        "spot_label": fspot,
+                        "message": f"Item logged at {sname} Lost & Found Desk ({fspot}).",
+                    },
+                )
                 success = f"Logged {tag_row['tag_code']} as found ({fspot})!"
 
         school_tags = conn.execute(
@@ -1684,16 +1713,27 @@ def scan_tag(tag_code):
         abort(404, description="Invalid Back2Me Tag Code.")
 
     if request.method == "GET":
+        now_scan = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         conn.execute(
             "INSERT INTO scan_logs (tag_code, scanned_at, user_agent, ip_address) VALUES (?, ?, ?, ?)",
             (
                 tag_code,
-                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                now_scan,
                 request.headers.get("User-Agent", "")[:180],
                 request.remote_addr,
             ),
         )
         conn.commit()
+        if tag["status"] == "active":
+            notify_tag_realtime(
+                tag,
+                "tag.scanned",
+                {
+                    "tag_code": tag_code,
+                    "child_nickname": tag["child_nickname"] or "",
+                    "scanned_at": now_scan,
+                },
+            )
 
     if tag["status"] == "unclaimed":
         error = None
@@ -1809,7 +1849,8 @@ def scan_tag(tag_code):
 
     spot_success = None
     spot_wa_url = None
-    wa_num = format_wa_number(tag["whatsapp"] or tag["phone"])
+    hide_phone = bool(tag["hide_phone"])
+    wa_num = "" if hide_phone else format_wa_number(tag["whatsapp"] or tag["phone"])
 
     if request.method == "POST":
         spot_label = request.form.get("spot_label", "").strip()
@@ -1833,15 +1874,25 @@ def scan_tag(tag_code):
             conn.commit()
             summary = spot_label if not message_text else f"{spot_label} - {message_text}" if spot_label else message_text
             spot_success = f"Alert saved for parent: \"{summary}\""
-            spot_wa_url = f"https://wa.me/{wa_num}?text=" + quote(
-                f"Assalam-o-Alaikum! I found your Back2Me item ({tag_code}). Update: {summary}"
+            notify_tag_realtime(
+                tag,
+                "finder.spot_alert",
+                {
+                    "tag_code": tag_code,
+                    "finder_name": finder_name or "Anonymous Finder",
+                    "spot_label": spot_label or "Custom Note",
+                    "message": summary,
+                },
             )
+            if not hide_phone and wa_num:
+                spot_wa_url = f"https://wa.me/{wa_num}?text=" + quote(
+                    f"Assalam-o-Alaikum! I found your Back2Me item ({tag_code}). Update: {summary}"
+                )
 
     wa_text = quote(
         f"Assalam-o-Alaikum! I found a Back2Me tagged item (Code: {tag_code}). Please let me know how to return it."
     )
-    wa_link = f"https://wa.me/{wa_num}?text={wa_text}"
-    hide_phone = bool(tag["hide_phone"])
+    wa_link = f"https://wa.me/{wa_num}?text={wa_text}" if (not hide_phone and wa_num) else ""
     conn.close()
 
     return render_template_string(
@@ -1873,15 +1924,18 @@ def scan_tag(tag_code):
             </div>
           {% endif %}
 
-          <a class="btn btn-wa" href="{{ wa_link }}" target="_blank">WhatsApp Parent</a>
-
-          {% if not hide_phone %}
+          {% if not hide_phone and wa_link %}
+            <a class="btn btn-wa" href="{{ wa_link }}" target="_blank">WhatsApp Parent</a>
             <a class="btn btn-call" href="tel:{{ tag['phone'] }}">Call Parent ({{ tag['parent_name'] }})</a>
           {% else %}
-            <p style="text-align:center;font-size:12px;color:#667;margin:8px 0 0;">
-              <i>Parent phone number is hidden for privacy. Use WhatsApp or leave a quick note below.</i>
+            <p style="text-align:center;font-size:12.5px;color:#1565c0;background:#eef5ff;padding:8px 10px;border-radius:10px;margin:8px 0;">
+              <b>Privacy Mode Active:</b> Parent phone number is hidden. Use Private Live Chat or Quick Spot Alerts below.
             </p>
           {% endif %}
+
+          <form method="POST" action="/t/{{ tag['tag_code'] }}/start-chat">
+            <button class="btn btn-green" type="submit">Message Parent Privately (Live Chat)</button>
+          </form>
 
           {% if tag['school_office'] %}
             <a class="btn btn-school" href="tel:{{ tag['school_office'] }}">
@@ -1889,7 +1943,9 @@ def scan_tag(tag_code):
             </a>
           {% endif %}
 
-          <button class="btn btn-loc" type="button" onclick="sendLocation()">Send My GPS Location via WhatsApp</button>
+          <button class="btn btn-loc" type="button" onclick="sendLocation()">
+            {% if hide_phone %}Share My GPS Pin Privately (Live Chat){% else %}Send My GPS Location via WhatsApp{% endif %}
+          </button>
 
           <div style="margin-top:18px;padding-top:14px;border-top:1px solid #e6ecf5;">
             <div style="font-size:13px;font-weight:700;color:#1565c0;text-align:center;">
@@ -1932,11 +1988,24 @@ def scan_tag(tag_code):
             navigator.geolocation.getCurrentPosition(function(pos) {
               const lat = pos.coords.latitude.toFixed(6);
               const lng = pos.coords.longitude.toFixed(6);
-              const mapsUrl = "https://maps.google.com/?q=" + lat + "," + lng;
-              const text = encodeURIComponent("Assalam-o-Alaikum! I found your Back2Me item ({{ tag['tag_code'] }}). My location: " + mapsUrl);
-              window.open("https://wa.me/{{ wa_num }}?text=" + text, "_blank");
+              {% if hide_phone %}
+                const f = document.createElement("form");
+                f.method = "POST";
+                f.action = "/t/{{ tag['tag_code'] }}/start-chat";
+                [["lat", lat], ["lng", lng]].forEach(([k, v]) => {
+                  const inp = document.createElement("input");
+                  inp.type = "hidden"; inp.name = k; inp.value = v;
+                  f.appendChild(inp);
+                });
+                document.body.appendChild(f);
+                f.submit();
+              {% else %}
+                const mapsUrl = "https://maps.google.com/?q=" + lat + "," + lng;
+                const text = encodeURIComponent("Assalam-o-Alaikum! I found your Back2Me item ({{ tag['tag_code'] }}). My location: " + mapsUrl);
+                window.open("https://wa.me/{{ wa_num }}?text=" + text, "_blank");
+              {% endif %}
             }, function() {
-              alert("Could not get location. Please use the WhatsApp or Quick Spot buttons above.");
+              alert("Could not get location. Please use Live Chat or Quick Spot buttons above.");
             });
           }
         </script>
@@ -1962,26 +2031,32 @@ def parent_portal():
         raw_phone = request.form.get("phone", "").strip()
         pin = request.form.get("pin", "").strip()
         norm_phone = format_wa_number(raw_phone)
-
-        conn = get_db()
-        all_active = conn.execute("SELECT * FROM tags WHERE status != 'unclaimed'").fetchall()
-        conn.close()
-
-        matched_tags = []
-        valid_pin = False
-        for t in all_active:
-            if format_wa_number(t["phone"]) == norm_phone and norm_phone:
-                matched_tags.append(t)
-                if t["pin_hash"] and check_password_hash(t["pin_hash"], pin):
-                    valid_pin = True
-
-        if matched_tags and valid_pin:
-            session["parent_phone_wa"] = norm_phone
-            for t in matched_tags:
-                session[f"pin_ok_{t['tag_code']}"] = True
-            return redirect(url_for("parent_portal"))
+        rate_key = f"parent_login:{request.remote_addr}:{norm_phone}"
+        limited, retry_after = login_limiter.is_limited(rate_key)
+        if limited:
+            error = f"Too many PIN attempts. Please wait {retry_after} seconds."
         else:
-            error = "No activated pack found for this Mobile Number & PIN."
+            conn = get_db()
+            all_active = conn.execute("SELECT * FROM tags WHERE status != 'unclaimed'").fetchall()
+            conn.close()
+
+            matched_tags = []
+            valid_pin = False
+            for t in all_active:
+                if format_wa_number(t["phone"]) == norm_phone and norm_phone:
+                    matched_tags.append(t)
+                    if t["pin_hash"] and check_password_hash(t["pin_hash"], pin):
+                        valid_pin = True
+
+            if matched_tags and valid_pin:
+                login_limiter.reset(rate_key)
+                session["parent_phone_wa"] = norm_phone
+                for t in matched_tags:
+                    session[f"pin_ok_{t['tag_code']}"] = True
+                return redirect(url_for("parent_portal"))
+            else:
+                login_limiter.record_failure(rate_key)
+                error = "No activated pack found for this Mobile Number & PIN."
 
     logged_wa = session.get("parent_phone_wa")
     if logged_wa:
@@ -2008,6 +2083,15 @@ def parent_portal():
                 total_credits += td.get("referral_credits") or 0
                 session[f"pin_ok_{td['tag_code']}"] = True
                 my_packs.append(td)
+
+        my_codes = [p["tag_code"] for p in my_packs]
+        active_chats = []
+        if my_codes:
+            placeholders = ",".join("?" for _ in my_codes)
+            active_chats = conn.execute(
+                f"SELECT * FROM finder_chat_sessions WHERE tag_code IN ({placeholders}) ORDER BY id DESC LIMIT 10",
+                my_codes,
+            ).fetchall()
         conn.close()
 
         share_text = quote(
@@ -2049,6 +2133,21 @@ def parent_portal():
               </div>
               {% endif %}
 
+              {% if active_chats %}
+              <div style="margin-top:14px;background:#eef5ff;border:1.5px solid #90caf9;border-radius:14px;padding:12px;">
+                <div style="font-weight:800;color:#0d47a1;font-size:14px;margin-bottom:6px;">Live Finder Chats</div>
+                {% for ch in active_chats %}
+                  <div style="display:flex;justify-content:space-between;align-items:center;background:#fff;padding:8px 10px;border-radius:10px;margin-top:6px;font-size:12.5px;">
+                    <div>
+                      <b>{{ ch['tag_code'] }}</b> &mdash; {{ ch['finder_name'] }}
+                      <span class="badge {% if ch['status']=='open' %}b-active{% else %}b-Paid{% endif %}">{{ ch['status'] }}</span>
+                    </div>
+                    <a class="btn btn-green btn-sm" href="/chat/{{ ch['session_token'] }}">Open Chat</a>
+                  </div>
+                {% endfor %}
+              </div>
+              {% endif %}
+
               <div style="margin-top:16px;">
                 {% for p in my_packs %}
                 <div class="pack-item">
@@ -2086,11 +2185,37 @@ def parent_portal():
                   setTimeout(() => btn.innerText = "Copy Code", 1500);
                 });
               }
+              (function connectParentSSE() {
+                const es = new EventSource("/sse/parent");
+                function pop(msg) {
+                  const box = document.createElement("div");
+                  box.style.cssText = "position:fixed;bottom:16px;right:16px;background:#0d47a1;color:#fff;padding:12px 16px;border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,0.25);z-index:999;font-size:13px;";
+                  box.innerHTML = msg + ' <button onclick="location.reload()" style="margin-left:8px;background:#ffca28;color:#111;border:none;padding:4px 8px;border-radius:6px;font-weight:700;cursor:pointer;">View</button>';
+                  document.body.appendChild(box);
+                }
+                es.addEventListener("tag.scanned", (e) => {
+                  const d = JSON.parse(e.data).payload;
+                  pop("QR Scanned: <b>" + d.tag_code + "</b>");
+                });
+                es.addEventListener("finder.spot_alert", (e) => {
+                  const d = JSON.parse(e.data).payload;
+                  pop("Spot Alert (" + d.tag_code + "): " + d.spot_label);
+                });
+                es.addEventListener("chat.started", (e) => {
+                  const d = JSON.parse(e.data).payload;
+                  pop("New Live Finder Chat on <b>" + d.tag_code + "</b>!");
+                });
+                es.addEventListener("chat.message", (e) => {
+                  const d = JSON.parse(e.data).payload;
+                  pop("New Finder Message on <b>" + d.tag_code + "</b>");
+                });
+              })();
             </script>
             </body></html>
             """,
             base_css=BASE_CSS,
             my_packs=my_packs,
+            active_chats=active_chats,
             primary_ref_code=primary_ref_code,
             total_credits=total_credits,
             share_text=share_text,
@@ -2126,7 +2251,9 @@ def parent_portal():
 
 @app.route("/parent/logout")
 def parent_logout():
-    session.clear()
+    session.pop("parent_phone_wa", None)
+    for k in [key for key in list(session.keys()) if key.startswith("pin_ok_")]:
+        session.pop(k, None)
     return redirect(url_for("parent_portal"))
 
 
@@ -2941,6 +3068,7 @@ def add_school():
     passcode = request.form.get("passcode", "").strip()
     if sname and scode and passcode:
         conn = get_db()
+        hashed_pw = generate_password_hash(passcode)
         conn.execute(
             """
             INSERT INTO schools (school_code, school_name, office_phone, passcode, created_at)
@@ -2950,7 +3078,7 @@ def add_school():
               office_phone=excluded.office_phone,
               passcode=excluded.passcode
             """,
-            (scode, sname, ophone, passcode, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+            (scode, sname, ophone, hashed_pw, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
         )
         conn.commit()
         conn.close()
@@ -3788,8 +3916,15 @@ init_oms(
     get_base_url_fn=get_base_url,
     send_telegram_fn=send_telegram_alert,
 )
+init_chat(
+    get_db_fn=get_db,
+    base_css=BASE_CSS,
+    format_wa_fn=format_wa_number,
+    send_telegram_fn=send_telegram_alert,
+)
 app.register_blueprint(rbac_bp)
 app.register_blueprint(oms_bp)
+app.register_blueprint(chat_bp)
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
