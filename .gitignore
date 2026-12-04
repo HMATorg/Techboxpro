@@ -1,6 +1,9 @@
 __pycache__/
 *.pyc
+.venv/
 back2me.db
+back2me.db-shm
+back2me.db-wal
 uploads/
 brand_assets/
 .env

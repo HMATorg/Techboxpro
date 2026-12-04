@@ -30,14 +30,17 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 app.secret_key = os.environ.get("SECRET_KEY", "back2me-super-secret-key-2026")
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
 ADMIN_PASSCODE = os.environ.get("ADMIN_PASSCODE", "admin123")
 
-DATA_DIR = os.environ.get("DATA_DIR", ".")
+DATA_DIR = os.environ.get("DATA_DIR") or os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") or "."
 os.makedirs(DATA_DIR, exist_ok=True)
 DB_PATH = os.path.join(DATA_DIR, "back2me.db")
 UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
@@ -79,8 +82,10 @@ PRODUCT_CATALOG = {
 # 1. DATABASE SETUP & AUTO-MIGRATION (SQLite)
 # ==========================================
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=30000")
     return conn
 
 
@@ -346,6 +351,9 @@ def get_base_url():
     env_url = os.environ.get("BASE_URL")
     if env_url:
         return env_url.rstrip("/")
+    railway_domain = os.environ.get("RAILWAY_PUBLIC_DOMAIN")
+    if railway_domain:
+        return f"https://{railway_domain.strip().rstrip('/')}"
     return request.host_url.rstrip("/")
 
 
@@ -839,6 +847,17 @@ BASE_CSS = """
 # ==========================================
 # 4. BRAND ASSETS SERVING & LIVE PROMO CHECK
 # ==========================================
+@app.route("/health")
+def health_check():
+    try:
+        conn = get_db()
+        conn.execute("SELECT 1").fetchone()
+        conn.close()
+        return jsonify({"status": "ok"}), 200
+    except Exception as exc:
+        return jsonify({"status": "error", "detail": str(exc)}), 500
+
+
 @app.route("/brand-asset/<filename>")
 def serve_brand_asset(filename):
     safe_name = secure_filename(filename)
@@ -3830,9 +3849,11 @@ def admin_logout():
 init_db()
 
 if __name__ == "__main__":
-    print("Back2Me Storefront: http://127.0.0.1:5000/")
-    print("Track Order:        http://127.0.0.1:5000/track")
-    print("Parent Portal:      http://127.0.0.1:5000/parent")
-    print("School B2B Portal:  http://127.0.0.1:5000/school")
-    print("Admin Dashboard:    http://127.0.0.1:5000/admin  (Default Passcode: admin123)")
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    port = int(os.environ.get("PORT", 5000))
+    debug = os.environ.get("FLASK_DEBUG", "false").lower() == "true"
+    print(f"Back2Me Storefront: http://127.0.0.1:{port}/")
+    print(f"Track Order:        http://127.0.0.1:{port}/track")
+    print(f"Parent Portal:      http://127.0.0.1:{port}/parent")
+    print(f"School B2B Portal:  http://127.0.0.1:{port}/school")
+    print(f"Admin Dashboard:    http://127.0.0.1:{port}/admin")
+    app.run(host="0.0.0.0", port=port, debug=debug)
