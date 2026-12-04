@@ -36,6 +36,7 @@ from werkzeug.utils import secure_filename
 
 from rbac import get_current_staff, log_audit, require_permission, staff_has_permissions
 from realtime import broker
+from ui import OPS_CSS, render_ops_sidebar, status_badge_class
 
 # ---------------------------------------------------------------------------
 # Order Lifecycle State Machine
@@ -849,6 +850,8 @@ def ops_orders():
         "in_transit": 0,
         "delivered": 0,
         "issues": 0,
+        "sla_breaches": 0,
+        "paid_revenue": 0,
     }
     filtered = []
     for r in all_rows:
@@ -856,7 +859,12 @@ def ops_orders():
         st = normalize_status(od["order_status"])
         od["norm_status"] = st
         od["status_label"] = STATUS_LABELS.get(st, st)
+        od["badge_cls"] = status_badge_class(st)
         od["sla_badge"] = get_order_sla_badge(od)
+        if od["sla_badge"]:
+            counts["sla_breaches"] += 1
+        if (od.get("payment_status") or "").lower() == "paid":
+            counts["paid_revenue"] += od.get("total_pkr") or 0
 
         if st in ("pending", "payment_review"):
             counts["needs_action"] += 1
@@ -900,133 +908,142 @@ def ops_orders():
     return render_template_string(
         """
         <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>Order Management Console - Back2Me</title>{{ base_css|safe }}
-        <style>
-          .ops-tabs { display:flex; gap:8px; flex-wrap:wrap; margin:16px 0; }
-          .ops-tab { text-decoration:none; padding:7px 12px; border-radius:10px; font-size:12.5px; font-weight:700;
-                     background:#f0f4fa; color:#334; border:1px solid #d5dce6; }
-          .ops-tab.active { background:#1565c0; color:#fff; border-color:#1565c0; }
-          .live-pill { display:inline-flex; align-items:center; gap:6px; background:#e8f5e9; color:#2e7d32;
-                       padding:4px 10px; border-radius:999px; font-size:12px; font-weight:700; }
-          .live-dot { width:8px; height:8px; border-radius:50%; background:#2e7d32; display:inline-block; }
-          .sla-tag { background:#ffebee; color:#c62828; font-size:11px; font-weight:700; padding:2px 7px; border-radius:6px; display:inline-block; margin-top:3px; }
-          #liveToast { display:none; position:fixed; bottom:18px; right:18px; background:#0d47a1; color:#fff;
-                       padding:12px 16px; border-radius:12px; box-shadow:0 8px 24px rgba(0,0,0,0.22); z-index:999; font-size:13px; }
-        </style>
-        </head><body>
-        <div class="wide-wrap"><div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
-            <div>
-              <h1 style="margin:0;color:#1565c0;">Back<span style="color:#f9a825;">2</span>Me Order Management</h1>
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:4px;">
-                <span style="font-size:13px;color:#556;">Signed in as <b>{{ staff['full_name'] }}</b> ({{ staff['roles']|join(', ') }})</span>
+        <title>Order Management Console - Back2Me</title>{{ ops_css|safe }}</head><body>
+        <div class="ops-shell">
+          {{ sidebar_html|safe }}
+          <main class="ops-main">
+            <div class="ops-header">
+              <div>
+                <h1 class="ops-title">Order Management Console</h1>
+                <p class="ops-sub">Verify receipts, reserve QR packs, dispatch couriers &amp; monitor SLAs in real time</p>
+              </div>
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
                 <span class="live-pill" id="liveBadge"><span class="live-dot"></span> Realtime Live ({{ broker_backend }})</span>
+                {% if 'orders:export' in staff['permissions'] %}
+                  <a class="btn btn-outline btn-sm" href="/ops/orders/export.csv">&#128229; Export CSV</a>
+                {% endif %}
               </div>
             </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              {% if 'orders:export' in staff['permissions'] %}
-                <a class="btn btn-green btn-sm" href="/ops/orders/export.csv">Export Orders CSV</a>
+
+            {% if flash_msg %}<div class="alert-ok">{{ flash_msg }}</div>{% endif %}
+            {% if flash_err %}<div class="alert-err">{{ flash_err }}</div>{% endif %}
+
+            <div class="kpi-grid">
+              <div class="kpi-card kpi-accent-blue">
+                <div class="kpi-num">{{ counts['all'] }}</div>
+                <div class="kpi-lbl">Total Orders</div>
+              </div>
+              <div class="kpi-card kpi-accent-amber">
+                <div class="kpi-num">{{ counts['needs_action'] }}</div>
+                <div class="kpi-lbl">Needs Verification</div>
+              </div>
+              <div class="kpi-card kpi-accent-pink">
+                <div class="kpi-num">{{ counts['packing'] + counts['ready_to_ship'] }}</div>
+                <div class="kpi-lbl">Packing / Ready</div>
+              </div>
+              <div class="kpi-card kpi-accent-green">
+                <div class="kpi-num">{{ counts['delivered'] }}</div>
+                <div class="kpi-lbl">Delivered</div>
+              </div>
+              <div class="kpi-card kpi-accent-blue">
+                <div class="kpi-num">Rs. {{ "{:,}".format(counts['paid_revenue']) }}</div>
+                <div class="kpi-lbl">Verified Revenue</div>
+              </div>
+              {% if counts['sla_breaches'] %}
+              <div class="kpi-card kpi-accent-red">
+                <div class="kpi-num" style="color:#dc2626;">{{ counts['sla_breaches'] }}</div>
+                <div class="kpi-lbl">SLA Alerts</div>
+              </div>
               {% endif %}
-              {% if 'audit:read' in staff['permissions'] %}
-                <a class="btn btn-loc btn-sm" href="/ops/audit">Audit Logs</a>
-              {% endif %}
-              {% if 'rbac:manage_staff' in staff['permissions'] %}
-                <a class="btn btn-call btn-sm" href="/ops/staff">Staff RBAC</a>
-              {% endif %}
-              {% if 'super_admin' in staff['roles'] %}
-                <a class="btn btn-school btn-sm" href="/admin">Admin Studio</a>
-              {% endif %}
-              <a class="btn btn-dark btn-sm" href="/ops/logout">Logout</a>
             </div>
-          </div>
 
-          {% if flash_msg %}<div class="ok" style="margin-top:12px;">{{ flash_msg }}</div>{% endif %}
-          {% if flash_err %}<div class="alert" style="margin-top:12px;">{{ flash_err }}</div>{% endif %}
+            <div class="panel">
+              <div class="ops-tabs">
+                <a class="ops-tab {% if queue_tab=='all' %}active{% endif %}" href="/ops/orders?tab=all">All ({{ counts['all'] }})</a>
+                <a class="ops-tab {% if queue_tab=='needs_action' %}active{% endif %}" href="/ops/orders?tab=needs_action">Needs Verification ({{ counts['needs_action'] }})</a>
+                <a class="ops-tab {% if queue_tab=='packing' %}active{% endif %}" href="/ops/orders?tab=packing">Confirmed / Packing ({{ counts['packing'] }})</a>
+                <a class="ops-tab {% if queue_tab=='ready_to_ship' %}active{% endif %}" href="/ops/orders?tab=ready_to_ship">Ready to Ship ({{ counts['ready_to_ship'] }})</a>
+                <a class="ops-tab {% if queue_tab=='in_transit' %}active{% endif %}" href="/ops/orders?tab=in_transit">In Transit ({{ counts['in_transit'] }})</a>
+                <a class="ops-tab {% if queue_tab=='delivered' %}active{% endif %}" href="/ops/orders?tab=delivered">Delivered ({{ counts['delivered'] }})</a>
+                <a class="ops-tab {% if queue_tab=='issues' %}active{% endif %}" href="/ops/orders?tab=issues">On Hold / Issues ({{ counts['issues'] }})</a>
+              </div>
 
-          <div class="ops-tabs">
-            <a class="ops-tab {% if queue_tab=='all' %}active{% endif %}" href="/ops/orders?tab=all">All ({{ counts['all'] }})</a>
-            <a class="ops-tab {% if queue_tab=='needs_action' %}active{% endif %}" href="/ops/orders?tab=needs_action">Needs Verification ({{ counts['needs_action'] }})</a>
-            <a class="ops-tab {% if queue_tab=='packing' %}active{% endif %}" href="/ops/orders?tab=packing">Confirmed / Packing ({{ counts['packing'] }})</a>
-            <a class="ops-tab {% if queue_tab=='ready_to_ship' %}active{% endif %}" href="/ops/orders?tab=ready_to_ship">Ready to Ship ({{ counts['ready_to_ship'] }})</a>
-            <a class="ops-tab {% if queue_tab=='in_transit' %}active{% endif %}" href="/ops/orders?tab=in_transit">In Transit ({{ counts['in_transit'] }})</a>
-            <a class="ops-tab {% if queue_tab=='delivered' %}active{% endif %}" href="/ops/orders?tab=delivered">Delivered ({{ counts['delivered'] }})</a>
-            <a class="ops-tab {% if queue_tab=='issues' %}active{% endif %}" href="/ops/orders?tab=issues">On Hold / Issues ({{ counts['issues'] }})</a>
-          </div>
+              <form method="GET" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
+                <input type="hidden" name="tab" value="{{ queue_tab }}">
+                <input name="q" value="{{ q }}" placeholder="Search order #, phone, customer, city, tracking, or pack code..." style="flex:1;min-width:240px;">
+                <button class="btn btn-primary btn-sm" type="submit">Search</button>
+                {% if q %}<a class="btn btn-outline btn-sm" href="/ops/orders?tab={{ queue_tab }}">Clear</a>{% endif %}
+              </form>
 
-          <form method="GET" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-            <input type="hidden" name="tab" value="{{ queue_tab }}">
-            <input name="q" value="{{ q }}" placeholder="Search order #, phone, customer, city, tracking, or pack code..." style="flex:1;min-width:240px;">
-            <button class="btn btn-call btn-sm" type="submit">Search</button>
-            {% if q %}<a class="btn btn-dark btn-sm" href="/ops/orders?tab={{ queue_tab }}">Clear</a>{% endif %}
-          </form>
+              <form method="POST" action="/ops/orders/bulk-transition">
+                {% if 'orders:update_status' in staff['permissions'] %}
+                <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:#f8fafc;padding:10px 14px;border-radius:12px;border:1px solid #e2e8f0;margin-bottom:14px;">
+                  <span style="font-size:12.5px;font-weight:700;color:#0a2540;">Bulk Status Action:</span>
+                  <select name="target_status" style="width:auto;padding:6px 12px;font-size:12.5px;">
+                    <option value="confirmed">Confirm Orders</option>
+                    <option value="packing">Move to Packing</option>
+                    <option value="ready_to_ship">Mark Ready to Ship</option>
+                    <option value="dispatched">Mark Dispatched</option>
+                    <option value="delivered">Mark Delivered</option>
+                  </select>
+                  <button class="btn btn-dark btn-sm" type="submit">Apply to Selected</button>
+                </div>
+                {% endif %}
 
-          <form method="POST" action="/ops/orders/bulk-transition">
-            {% if 'orders:update_status' in staff['permissions'] %}
-            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:#f8fbff;padding:10px 12px;border-radius:10px;border:1px solid #dce6f5;margin-bottom:10px;">
-              <span style="font-size:12.5px;font-weight:700;color:#0d47a1;">Bulk Action on Selected:</span>
-              <select name="target_status" style="width:auto;padding:6px 10px;font-size:12.5px;">
-                <option value="confirmed">Confirm Orders</option>
-                <option value="packing">Move to Packing</option>
-                <option value="ready_to_ship">Mark Ready to Ship</option>
-                <option value="dispatched">Mark Dispatched</option>
-                <option value="delivered">Mark Delivered</option>
-              </select>
-              <button class="btn btn-dark btn-sm" type="submit">Apply Bulk Status</button>
+                <div class="table-wrap">
+                  <table>
+                    <tr>
+                      <th style="width:28px;"><input type="checkbox" onclick="document.querySelectorAll('.ord-chk').forEach(c=>c.checked=this.checked)" style="width:16px;height:16px;"></th>
+                      <th>Order #</th>
+                      <th>Customer &amp; City</th>
+                      <th>Product &amp; Total</th>
+                      <th>Payment</th>
+                      <th>Packs &amp; Courier</th>
+                      <th>Status &amp; SLA</th>
+                      <th>Action</th>
+                    </tr>
+                    {% for o in orders %}
+                    <tr>
+                      <td><input class="ord-chk" type="checkbox" name="order_ids" value="{{ o['id'] }}" style="width:16px;height:16px;"></td>
+                      <td>
+                        <b style="color:#0a2540;">{{ o['order_no'] }}</b><br>
+                        <span style="font-size:11px;color:#64748b;">{{ o['created_at'] }}</span>
+                      </td>
+                      <td>
+                        <b>{{ o['customer_name'] }}</b><br>
+                        <span style="font-size:12px;color:#64748b;">{{ o['customer_phone'] }} &bull; {{ o['city'] }}</span>
+                      </td>
+                      <td>
+                        <span style="font-size:12.5px;">{{ o['product_type'] }} &times; <b>{{ o['quantity'] }}</b></span><br>
+                        <b>Rs. {{ "{:,}".format(o['total_pkr']) }}</b>
+                        {% if o['promo_code'] %}<span class="badge b-amber">{{ o['promo_code'] }}</span>{% endif %}
+                      </td>
+                      <td>
+                        <span style="font-size:12px;font-weight:600;">{{ o['payment_method'] }}</span><br>
+                        <span class="badge {% if (o['payment_status'] or 'unpaid')=='paid' %}b-green{% else %}b-purple{% endif %}">{{ o['payment_status'] or 'unpaid' }}</span>
+                        {% if o['screenshot_file'] %}<br><a style="font-size:11.5px;font-weight:600;" href="/ops/receipt/{{ o['screenshot_file'] }}" target="_blank">View Receipt &nearr;</a>{% endif %}
+                      </td>
+                      <td style="font-size:12px;">
+                        {% if o['assigned_tag_code'] %}<b>{{ o['assigned_tag_code'] }}</b>{% else %}<span style="color:#94a3b8;">Unassigned</span>{% endif %}
+                        {% if o['courier_tracking'] %}<br><span style="color:#1565c0;font-weight:600;">{{ o['courier_provider'] }} {{ o['courier_tracking'] }}</span>{% endif %}
+                      </td>
+                      <td>
+                        <span class="badge {{ o['badge_cls'] }}">{{ o['status_label'] }}</span>
+                        {% if o['sla_badge'] %}<br><span class="badge b-red" style="margin-top:4px;">{{ o['sla_badge'] }}</span>{% endif %}
+                      </td>
+                      <td>
+                        <a class="btn btn-primary btn-sm" href="/ops/orders/{{ o['id'] }}">Manage &rarr;</a>
+                      </td>
+                    </tr>
+                    {% else %}
+                    <tr><td colspan="8" style="text-align:center;color:#64748b;padding:30px;">No orders in this queue.</td></tr>
+                    {% endfor %}
+                  </table>
+                </div>
+              </form>
             </div>
-            {% endif %}
-
-            <div class="table-wrap">
-              <table>
-                <tr>
-                  <th style="width:28px;"><input type="checkbox" onclick="document.querySelectorAll('.ord-chk').forEach(c=>c.checked=this.checked)" style="width:16px;height:16px;"></th>
-                  <th>Order #</th>
-                  <th>Customer &amp; City</th>
-                  <th>Product &amp; Total</th>
-                  <th>Payment</th>
-                  <th>Packs &amp; Courier</th>
-                  <th>Status &amp; SLA</th>
-                  <th>Manage</th>
-                </tr>
-                {% for o in orders %}
-                <tr>
-                  <td><input class="ord-chk" type="checkbox" name="order_ids" value="{{ o['id'] }}" style="width:16px;height:16px;"></td>
-                  <td>
-                    <b>{{ o['order_no'] }}</b><br>
-                    <span style="font-size:11px;color:#667;">{{ o['created_at'] }}</span>
-                  </td>
-                  <td>
-                    <b>{{ o['customer_name'] }}</b><br>
-                    <span style="font-size:12px;color:#445;">{{ o['customer_phone'] }} &bull; {{ o['city'] }}</span>
-                  </td>
-                  <td>
-                    <span style="font-size:12.5px;">{{ o['product_type'] }} &times; <b>{{ o['quantity'] }}</b></span><br>
-                    <b>Rs. {{ "{:,}".format(o['total_pkr']) }}</b>
-                    {% if o['promo_code'] %}<span class="badge b-unclaimed">{{ o['promo_code'] }}</span>{% endif %}
-                  </td>
-                  <td>
-                    <span style="font-size:12px;">{{ o['payment_method'] }}</span><br>
-                    <span class="badge {% if (o['payment_status'] or 'unpaid')=='paid' %}b-Paid{% else %}b-Unpaid{% endif %}">{{ o['payment_status'] or 'unpaid' }}</span>
-                    {% if o['screenshot_file'] %}<br><a style="font-size:11.5px;" href="/ops/receipt/{{ o['screenshot_file'] }}" target="_blank">View Receipt</a>{% endif %}
-                  </td>
-                  <td style="font-size:12px;">
-                    {% if o['assigned_tag_code'] %}<b>{{ o['assigned_tag_code'] }}</b>{% else %}<span style="color:#888;">Unassigned</span>{% endif %}
-                    {% if o['courier_tracking'] %}<br>{{ o['courier_provider'] }} {{ o['courier_tracking'] }}{% endif %}
-                  </td>
-                  <td>
-                    <span class="badge b-{{ o['status_label'].split(' ')[0] }}">{{ o['status_label'] }}</span>
-                    {% if o['sla_badge'] %}<br><span class="sla-tag">{{ o['sla_badge'] }}</span>{% endif %}
-                  </td>
-                  <td>
-                    <a class="btn btn-call btn-sm" href="/ops/orders/{{ o['id'] }}">Open Order</a>
-                  </td>
-                </tr>
-                {% else %}
-                <tr><td colspan="8" style="text-align:center;color:#667;padding:24px;">No orders in this queue.</td></tr>
-                {% endfor %}
-              </table>
-            </div>
-          </form>
-        </div></div>
+          </main>
+        </div>
 
         <div id="liveToast"></div>
         <script>
@@ -1034,30 +1051,31 @@ def ops_orders():
             const es = new EventSource("/sse/oms/orders");
             const toast = document.getElementById("liveToast");
             function notify(text) {
-              toast.innerHTML = text + ' <button onclick="location.reload()" style="margin-left:10px;background:#ffca28;color:#111;border:none;padding:4px 8px;border-radius:6px;font-weight:700;cursor:pointer;">Refresh</button>';
+              toast.innerHTML = text + ' <button onclick="location.reload()" style="margin-left:10px;background:#ffca28;color:#111;border:none;padding:5px 10px;border-radius:8px;font-weight:700;cursor:pointer;">Refresh Queue</button>';
               toast.style.display = "block";
             }
             es.addEventListener("order.created", (e) => {
               const d = JSON.parse(e.data).payload;
-              notify("New Order: <b>" + d.order_no + "</b> (Rs. " + d.total_pkr + ")");
+              notify("&#128276; New Order: <b>" + d.order_no + "</b> (Rs. " + d.total_pkr + ")");
             });
             es.addEventListener("order.receipt_reuploaded", (e) => {
               const d = JSON.parse(e.data).payload;
-              notify("Receipt Re-uploaded for <b>" + d.order_no + "</b>");
+              notify("&#128247; Receipt Re-uploaded for <b>" + d.order_no + "</b>");
             });
             es.addEventListener("order.updated", (e) => {
               const d = JSON.parse(e.data).payload;
-              notify("Order <b>" + d.order_no + "</b> -> " + d.status_label);
+              notify("Order <b>" + d.order_no + "</b> &rarr; " + d.status_label);
             });
             es.onerror = () => {
               const b = document.getElementById("liveBadge");
-              if (b) { b.style.background = "#fff8e1"; b.style.color = "#f57f17"; }
+              if (b) { b.style.background = "#fef3c7"; b.style.color = "#b45309"; }
             };
           })();
         </script>
         </body></html>
         """,
-        base_css=_base_css,
+        ops_css=OPS_CSS,
+        sidebar_html=render_ops_sidebar(staff, "orders"),
         staff=staff,
         orders=filtered,
         counts=counts,
@@ -1204,184 +1222,214 @@ def ops_order_detail(order_id: int):
     return render_template_string(
         """
         <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>Order {{ order['order_no'] }} - Back2Me OMS</title>{{ base_css|safe }}</head><body>
-        <div class="wide-wrap"><div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
-            <div>
-              <h1 style="margin:0;color:#1565c0;">Order {{ order['order_no'] }}</h1>
-              <span class="badge b-{{ status_label.split(' ')[0] }}">{{ status_label }}</span>
-              <span class="badge {% if (order['payment_status'] or 'unpaid')=='paid' %}b-Paid{% else %}b-Unpaid{% endif %}">Payment: {{ order['payment_status'] or 'unpaid' }}</span>
+        <title>Order {{ order['order_no'] }} - Back2Me OMS</title>{{ ops_css|safe }}</head><body>
+        <div class="ops-shell">
+          {{ sidebar_html|safe }}
+          <main class="ops-main">
+            <div class="ops-header">
+              <div>
+                <h1 class="ops-title">Order {{ order['order_no'] }}</h1>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;">
+                  <span class="badge {{ status_badge }}">{{ status_label }}</span>
+                  <span class="badge {% if (order['payment_status'] or 'unpaid')=='paid' %}b-green{% else %}b-purple{% endif %}">Payment: {{ order['payment_status'] or 'unpaid' }}</span>
+                  <span style="font-size:12px;color:#64748b;">Placed {{ order['created_at'] }}</span>
+                </div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <a class="btn btn-wa btn-sm" href="{{ wa_update_url }}" target="_blank">&#128172; WhatsApp Update</a>
+                <a class="btn btn-amber btn-sm" href="/track?q={{ order['order_no'] }}" target="_blank">&#128666; Customer View</a>
+                <a class="btn btn-outline btn-sm" href="/ops/orders">&larr; Back to Queue</a>
+              </div>
             </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <a class="btn btn-wa btn-sm" href="{{ wa_update_url }}" target="_blank">Send WhatsApp Update</a>
-              <a class="btn btn-loc btn-sm" href="/track?q={{ order['order_no'] }}" target="_blank">Customer Track View</a>
-              <a class="btn btn-dark btn-sm" href="/ops/orders">&larr; All Orders</a>
+
+            {% if msg %}<div class="alert-ok">{{ msg }}</div>{% endif %}
+            {% if err %}<div class="alert-err">{{ err }}</div>{% endif %}
+
+            {% set rank_map = {'pending': 0, 'payment_review': 0, 'on_hold': 0, 'confirmed': 1, 'packing': 1, 'ready_to_ship': 2, 'dispatched': 3, 'out_for_delivery': 3, 'delivered': 4} %}
+            {% set cur_rank = rank_map.get(norm_status, 0) %}
+            <div class="panel" style="padding:14px 18px;">
+              <div class="stepper" style="margin:0;">
+                {% for idx, lbl in [(0,'1. Placed'), (1,'2. Confirmed'), (2,'3. Packed'), (3,'4. Dispatched'), (4,'5. Delivered')] %}
+                  <div class="step-node {% if norm_status not in ('cancelled','returned','refunded') and cur_rank > idx %}done{% elif norm_status not in ('cancelled','returned','refunded') and cur_rank == idx %}current{% endif %}">{{ lbl }}</div>
+                {% endfor %}
+              </div>
             </div>
-          </div>
 
-          {% if msg %}<div class="ok" style="margin-top:12px;">{{ msg }}</div>{% endif %}
-          {% if err %}<div class="alert" style="margin-top:12px;">{{ err }}</div>{% endif %}
-
-          <div class="grid-2" style="margin-top:16px;">
-            <div class="pack-item">
-              <h3 style="margin:0 0 8px;color:#0d47a1;">Customer &amp; Order Details</h3>
-              <p style="font-size:13.5px;line-height:1.65;margin:0;">
-                <b>Customer:</b> {{ order['customer_name'] }} ({{ order['customer_phone'] }})<br>
-                <b>City / Address:</b> {{ order['city'] }} &mdash; {{ order['delivery_address'] or 'Pickup' }}<br>
-                <b>Product:</b> {{ order['product_type'] }} &times; <b>{{ order['quantity'] }}</b><br>
-                <b>Total:</b> Rs. {{ "{:,}".format(order['total_pkr']) }} ({{ order['payment_method'] }})
-                {% if order['promo_code'] %}<br><b>Promo:</b> {{ order['promo_code'] }} (-Rs. {{ order['discount_pkr'] }}){% endif %}<br>
-                <b>Assigned Packs:</b> {{ assigned_packs|join(', ') if assigned_packs else 'None yet' }}<br>
-                {% if order['courier_tracking'] %}
-                  <b>Courier:</b> {{ order['courier_provider'] }} &mdash; <b>{{ order['courier_tracking'] }}</b>
-                  {% if order['courier_tracking_url'] %} (<a href="{{ order['courier_tracking_url'] }}" target="_blank">Track Courier</a>){% endif %}
+            <div class="grid-2">
+              <div class="panel">
+                <h3 class="panel-title">Customer &amp; Shipping Details</h3>
+                <p style="font-size:13.5px;line-height:1.75;margin:0;color:#334155;">
+                  <b>Customer:</b> {{ order['customer_name'] }} ({{ order['customer_phone'] }})<br>
+                  <b>City / Address:</b> {{ order['city'] }} &mdash; {{ order['delivery_address'] or 'Pickup' }}<br>
+                  <b>Product:</b> {{ order['product_type'] }} &times; <b>{{ order['quantity'] }}</b><br>
+                  <b>Total:</b> <b style="color:#0a2540;">Rs. {{ "{:,}".format(order['total_pkr']) }}</b> ({{ order['payment_method'] }})
+                  {% if order['promo_code'] %}<br><b>Promo:</b> <span class="badge b-amber">{{ order['promo_code'] }}</span> (-Rs. {{ order['discount_pkr'] }}){% endif %}<br>
+                  <b>Assigned Packs:</b> {{ assigned_packs|join(', ') if assigned_packs else 'None yet' }}<br>
+                  {% if order['courier_tracking'] %}
+                    <b>Courier:</b> {{ order['courier_provider'] }} &mdash; <b>{{ order['courier_tracking'] }}</b>
+                    {% if order['courier_tracking_url'] %} (<a href="{{ order['courier_tracking_url'] }}" target="_blank" style="font-weight:700;">Live Carrier Track &nearr;</a>){% endif %}
+                  {% endif %}
+                </p>
+                {% if assigned_packs and 'studio:download_pdf' in staff['permissions'] %}
+                  <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap;">
+                    {% for pc in assigned_packs %}
+                      <a class="btn btn-green btn-sm" href="/admin/pack-pdf/{{ pc }}">&#128424; Print PDF ({{ pc }})</a>
+                    {% endfor %}
+                  </div>
                 {% endif %}
-              </p>
-              {% if assigned_packs and 'studio:download_pdf' in staff['permissions'] %}
-                <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;">
-                  {% for pc in assigned_packs %}
-                    <a class="btn btn-green btn-sm" href="/admin/pack-pdf/{{ pc }}">Download PDF ({{ pc }})</a>
+              </div>
+
+              <div class="panel">
+                <h3 class="panel-title">Payment Receipt Verification</h3>
+                {% if order['screenshot_file'] %}
+                  <div style="margin-bottom:10px;display:flex;align-items:center;gap:12px;">
+                    <a href="/ops/receipt/{{ order['screenshot_file'] }}" target="_blank">
+                      <img src="/ops/receipt/{{ order['screenshot_file'] }}" alt="Receipt" style="width:72px;height:72px;object-fit:cover;border-radius:10px;border:1.5px solid #cbd5e1;">
+                    </a>
+                    <div>
+                      <a href="/ops/receipt/{{ order['screenshot_file'] }}" target="_blank" class="btn btn-outline btn-sm">Open Full Screenshot &nearr;</a>
+                      <div style="font-size:11.5px;color:#64748b;margin-top:4px;">Verify amount Rs. {{ "{:,}".format(order['total_pkr']) }} before confirming.</div>
+                    </div>
+                  </div>
+                {% else %}
+                  <p style="font-size:13px;color:#64748b;margin:0 0 10px;">No receipt screenshot uploaded ({{ order['payment_method'] }}).</p>
+                {% endif %}
+                {% if 'payments:verify' in staff['permissions'] %}
+                <form method="POST">
+                  <input type="hidden" name="action" value="verify_payment">
+                  <input name="reason" placeholder="Optional rejection/hold reason (shown to customer on /track)">
+                  <div style="display:flex;gap:8px;margin-top:10px;">
+                    <button class="btn btn-green btn-sm" type="submit" name="decision" value="approve" style="flex:1;">&#10004; Approve &amp; Confirm</button>
+                    <button class="btn btn-danger btn-sm" type="submit" name="decision" value="reject" style="flex:1;">&#9888; Reject &amp; Hold</button>
+                  </div>
+                </form>
+                {% endif %}
+              </div>
+            </div>
+
+            <div class="grid-2">
+              {% if 'orders:update_status' in staff['permissions'] %}
+              <div class="panel">
+                <h3 class="panel-title">Transition Status &amp; Courier Dispatch</h3>
+                {% if allowed_next %}
+                <form method="POST">
+                  <input type="hidden" name="action" value="transition">
+                  <label>Next Valid State</label>
+                  <select name="to_status">
+                    {% for st in allowed_next %}
+                      <option value="{{ st }}">{{ status_labels[st] }}</option>
+                    {% endfor %}
+                  </select>
+                  <div class="grid-2">
+                    <div>
+                      <label>Courier Provider</label>
+                      <select name="courier_provider">
+                        <option value="">-- Select Courier --</option>
+                        {% for k, v in couriers.items() %}
+                          <option value="{{ k }}" {% if order['courier_provider']==k %}selected{% endif %}>{{ v['label'] }}</option>
+                        {% endfor %}
+                      </select>
+                    </div>
+                    <div>
+                      <label>Courier Tracking ID</label>
+                      <input name="courier_tracking" value="{{ order['courier_tracking'] or '' }}" placeholder="e.g. TCS-78945612">
+                    </div>
+                  </div>
+                  <div class="grid-2">
+                    <div>
+                      <label>Estimated Delivery</label>
+                      <input name="estimated_delivery" value="{{ order['estimated_delivery'] or '' }}" placeholder="e.g. 2-3 working days">
+                    </div>
+                    <div>
+                      <label>Payment Status</label>
+                      <select name="payment_status">
+                        <option value="unpaid" {% if (order['payment_status'] or 'unpaid')=='unpaid' %}selected{% endif %}>Unpaid</option>
+                        <option value="paid" {% if order['payment_status']=='paid' %}selected{% endif %}>Paid</option>
+                      </select>
+                    </div>
+                  </div>
+                  <label>Public Timeline Message (optional)</label>
+                  <input name="public_message" placeholder="Shown live on customer /track page">
+                  <label>Hold Reason (only if moving to On Hold)</label>
+                  <input name="hold_reason" value="{{ order['hold_reason'] or '' }}" placeholder="e.g. Please re-upload clearer receipt">
+                  <button class="btn btn-primary btn-block" type="submit" style="margin-top:14px;">Update Order Status</button>
+                </form>
+                {% else %}
+                  <p style="font-size:13px;color:#64748b;">This order is in terminal state <b>{{ status_label }}</b>.</p>
+                {% endif %}
+              </div>
+              {% endif %}
+
+              {% if 'orders:assign_packs' in staff['permissions'] %}
+              <div class="panel">
+                <h3 class="panel-title">Assign QR Pack Codes ({{ order['quantity'] }} needed)</h3>
+                <form method="POST">
+                  <input type="hidden" name="action" value="assign_packs">
+                  <div style="max-height:240px;overflow-y:auto;border:1.5px solid #e2e8f0;border-radius:12px;padding:10px;background:#f8fafc;">
+                    {% for ac in available_codes %}
+                      <label style="display:flex;align-items:center;gap:8px;margin:5px 0;font-weight:500;cursor:pointer;">
+                        <input type="checkbox" name="tag_codes" value="{{ ac['tag_code'] }}" style="width:16px;height:16px;margin:0;"
+                          {% if not assigned_packs and loop.index <= order['quantity'] %}checked{% endif %}>
+                        <b>{{ ac['tag_code'] }}</b> <span style="font-size:12px;color:#64748b;">{{ ac['product_type'] }}</span>
+                      </label>
+                    {% else %}
+                      <p style="font-size:12.5px;color:#dc2626;margin:4px 0;">No unclaimed packs available. Generate more in Admin Studio.</p>
+                    {% endfor %}
+                  </div>
+                  <button class="btn btn-dark btn-block" type="submit" style="margin-top:12px;">Reserve &amp; Assign Selected Packs</button>
+                </form>
+              </div>
+              {% endif %}
+            </div>
+
+            <div class="grid-2">
+              <div class="panel">
+                <h3 class="panel-title">Status History Timeline</h3>
+                <div class="v-timeline">
+                  {% for h in history %}
+                    <div class="v-item">
+                      <b>{{ status_labels.get(h['to_status'], h['to_status']) }}</b>
+                      <span style="font-size:11.5px;color:#64748b;">&bull; {{ h['created_at'] }} ({{ h['actor_email'] }})</span><br>
+                      <span style="color:#334155;">{{ h['public_message'] }}</span>
+                    </div>
                   {% endfor %}
                 </div>
-              {% endif %}
-            </div>
+              </div>
 
-            <div class="pack-item">
-              <h3 style="margin:0 0 8px;color:#0d47a1;">Payment Receipt Verification</h3>
-              {% if order['screenshot_file'] %}
-                <p style="margin:0 0 8px;"><a href="/ops/receipt/{{ order['screenshot_file'] }}" target="_blank" style="font-weight:700;color:#1565c0;">Open Full Payment Screenshot &rarr;</a></p>
-              {% else %}
-                <p style="font-size:13px;color:#667;margin:0 0 8px;">No screenshot uploaded ({{ order['payment_method'] }}).</p>
-              {% endif %}
-              {% if 'payments:verify' in staff['permissions'] %}
-              <form method="POST">
-                <input type="hidden" name="action" value="verify_payment">
-                <input name="reason" placeholder="Optional rejection/hold reason (if rejecting)">
-                <div style="display:flex;gap:8px;margin-top:8px;">
-                  <button class="btn btn-green btn-sm" type="submit" name="decision" value="approve" style="flex:1;">Approve Payment &amp; Confirm</button>
-                  <button class="btn btn-school btn-sm" type="submit" name="decision" value="reject" style="flex:1;">Reject &amp; Put On Hold</button>
-                </div>
-              </form>
-              {% endif %}
-            </div>
-          </div>
-
-          <div class="grid-2">
-            {% if 'orders:update_status' in staff['permissions'] %}
-            <div class="pack-item">
-              <h3 style="margin:0 0 8px;color:#0d47a1;">Transition Status &amp; Courier Dispatch</h3>
-              {% if allowed_next %}
-              <form method="POST">
-                <input type="hidden" name="action" value="transition">
-                <label>Next Valid Status</label>
-                <select name="to_status">
-                  {% for st in allowed_next %}
-                    <option value="{{ st }}">{{ status_labels[st] }}</option>
-                  {% endfor %}
-                </select>
-                <div class="grid-2">
-                  <div>
-                    <label>Courier Provider</label>
-                    <select name="courier_provider">
-                      <option value="">-- Select Courier --</option>
-                      {% for k, v in couriers.items() %}
-                        <option value="{{ k }}" {% if order['courier_provider']==k %}selected{% endif %}>{{ v['label'] }}</option>
-                      {% endfor %}
-                    </select>
+              <div class="panel">
+                <h3 class="panel-title">Order Notes</h3>
+                {% if 'orders:notes' in staff['permissions'] %}
+                <form method="POST" style="margin-bottom:12px;">
+                  <input type="hidden" name="action" value="add_note">
+                  <select name="visibility" style="margin-bottom:8px;">
+                    <option value="internal">Internal Staff Note (Hidden from customer)</option>
+                    <option value="customer">Customer Update (Visible live on /track)</option>
+                  </select>
+                  <textarea name="body" rows="2" required placeholder="Write note..."></textarea>
+                  <button class="btn btn-primary btn-sm" type="submit" style="margin-top:8px;">Add Note</button>
+                </form>
+                {% endif %}
+                {% for n in notes %}
+                  <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px;margin:8px 0;font-size:12.5px;">
+                    <span class="badge {% if n['visibility']=='customer' %}b-green{% else %}b-amber{% endif %}">{{ n['visibility'] }}</span>
+                    <b>{{ n['author_email'] }}</b> <span style="color:#64748b;">{{ n['created_at'] }}</span><br>
+                    <div style="margin-top:4px;color:#334155;">{{ n['body'] }}</div>
                   </div>
-                  <div>
-                    <label>Courier Tracking ID</label>
-                    <input name="courier_tracking" value="{{ order['courier_tracking'] or '' }}" placeholder="e.g. TCS-78945612">
-                  </div>
-                </div>
-                <div class="grid-2">
-                  <div>
-                    <label>Estimated Delivery</label>
-                    <input name="estimated_delivery" value="{{ order['estimated_delivery'] or '' }}" placeholder="e.g. 2-3 working days">
-                  </div>
-                  <div>
-                    <label>Payment Status</label>
-                    <select name="payment_status">
-                      <option value="unpaid" {% if (order['payment_status'] or 'unpaid')=='unpaid' %}selected{% endif %}>Unpaid</option>
-                      <option value="paid" {% if order['payment_status']=='paid' %}selected{% endif %}>Paid</option>
-                    </select>
-                  </div>
-                </div>
-                <label>Public Timeline Message (optional)</label>
-                <input name="public_message" placeholder="Shown on customer live tracking timeline">
-                <label>Hold Reason (only if moving to On Hold)</label>
-                <input name="hold_reason" value="{{ order['hold_reason'] or '' }}" placeholder="e.g. Please re-upload clearer receipt">
-                <button class="btn btn-call" type="submit">Update Order Status</button>
-              </form>
-              {% else %}
-                <p style="font-size:13px;color:#667;">This order is in terminal state <b>{{ status_label }}</b>.</p>
-              {% endif %}
+                {% else %}
+                  <p style="font-size:12.5px;color:#64748b;">No notes yet.</p>
+                {% endfor %}
+              </div>
             </div>
-            {% endif %}
-
-            {% if 'orders:assign_packs' in staff['permissions'] %}
-            <div class="pack-item">
-              <h3 style="margin:0 0 8px;color:#0d47a1;">Assign QR Pack Codes ({{ order['quantity'] }} needed)</h3>
-              <form method="POST">
-                <input type="hidden" name="action" value="assign_packs">
-                <div style="max-height:200px;overflow-y:auto;border:1px solid #d5dce6;border-radius:10px;padding:8px;background:#fff;">
-                  {% for ac in available_codes %}
-                    <label style="display:flex;align-items:center;gap:8px;margin:4px 0;font-weight:500;cursor:pointer;">
-                      <input type="checkbox" name="tag_codes" value="{{ ac['tag_code'] }}" style="width:16px;height:16px;margin:0;"
-                        {% if not assigned_packs and loop.index <= order['quantity'] %}checked{% endif %}>
-                      <b>{{ ac['tag_code'] }}</b> <span style="font-size:12px;color:#666;">{{ ac['product_type'] }}</span>
-                    </label>
-                  {% else %}
-                    <p style="font-size:12.5px;color:#b71c1c;">No unclaimed packs available. Generate more in Admin Studio.</p>
-                  {% endfor %}
-                </div>
-                <button class="btn btn-dark" type="submit">Reserve &amp; Assign Selected Packs</button>
-              </form>
-            </div>
-            {% endif %}
-          </div>
-
-          <div class="grid-2">
-            <div class="pack-item">
-              <h3 style="margin:0 0 8px;color:#0d47a1;">Status History Timeline</h3>
-              {% for h in history %}
-                <div style="border-left:3px solid #1565c0;padding:4px 10px;margin:8px 0;font-size:13px;">
-                  <b>{{ status_labels.get(h['to_status'], h['to_status']) }}</b>
-                  <span style="font-size:11.5px;color:#667;">({{ h['created_at'] }} &bull; {{ h['actor_email'] }})</span><br>
-                  <span>{{ h['public_message'] }}</span>
-                </div>
-              {% endfor %}
-            </div>
-
-            <div class="pack-item">
-              <h3 style="margin:0 0 8px;color:#0d47a1;">Order Notes</h3>
-              {% if 'orders:notes' in staff['permissions'] %}
-              <form method="POST" style="margin-bottom:10px;">
-                <input type="hidden" name="action" value="add_note">
-                <select name="visibility" style="margin-bottom:6px;">
-                  <option value="internal">Internal Staff Note (Hidden from customer)</option>
-                  <option value="customer">Customer Update (Visible on /track)</option>
-                </select>
-                <textarea name="body" rows="2" required placeholder="Write note..."></textarea>
-                <button class="btn btn-call btn-sm" type="submit" style="margin-top:6px;">Add Note</button>
-              </form>
-              {% endif %}
-              {% for n in notes %}
-                <div style="background:#fff;border:1px solid #dce6f5;border-radius:8px;padding:8px 10px;margin:6px 0;font-size:12.5px;">
-                  <span class="badge {% if n['visibility']=='customer' %}b-active{% else %}b-unclaimed{% endif %}">{{ n['visibility'] }}</span>
-                  <b>{{ n['author_email'] }}</b> <span style="color:#777;">{{ n['created_at'] }}</span><br>
-                  {{ n['body'] }}
-                </div>
-              {% else %}
-                <p style="font-size:12.5px;color:#667;">No notes yet.</p>
-              {% endfor %}
-            </div>
-          </div>
-        </div></div></body></html>
+          </main>
+        </div>
+        </body></html>
         """,
-        base_css=_base_css,
+        ops_css=OPS_CSS,
+        sidebar_html=render_ops_sidebar(staff, "orders"),
         staff=staff,
         order=order,
+        norm_status=norm_status,
+        status_badge=status_badge_class(norm_status),
         status_label=STATUS_LABELS.get(norm_status, norm_status),
         status_labels=STATUS_LABELS,
         allowed_next=allowed_next,
@@ -1512,78 +1560,100 @@ def live_track_order():
     return render_template_string(
         """
         <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>Live Order Tracking - Back2Me</title>{{ base_css|safe }}
+        <title>Live Order Tracking - Back2Me</title>{{ ops_css|safe }}
         <style>
-          .live-badge { display:inline-flex; align-items:center; gap:6px; background:#e8f5e9; color:#2e7d32;
-                        padding:3px 10px; border-radius:999px; font-size:11.5px; font-weight:700; }
-          .timeline-item { border-left:3px solid #1565c0; padding:6px 12px; margin:8px 0; background:#f8fbff; border-radius:0 8px 8px 0; font-size:13px; }
+          .pub-nav { background:#fff; border-bottom:1px solid #e2e8f0; padding:12px 20px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; }
+          .pub-logo { text-decoration:none; font-size:21px; font-weight:900; color:#1565c0; }
+          .pub-logo span { color:#f9a825; }
+          .track-hero { background:linear-gradient(135deg,#0a2540 0%,#1565c0 100%); color:#fff; padding:32px 18px 42px; text-align:center; }
+          .track-wrap { max-width:680px; margin:-24px auto 40px; padding:0 16px; }
         </style>
         </head><body>
-        <div class="wrap"><div class="card">
-          <div class="brand">
-            <h1>Back<span>2</span>Me</h1>
-            <div class="tagline">Live Realtime Order Tracking</div>
+        <div class="pub-nav">
+          <a class="pub-logo" href="/">Back<span>2</span>Me</a>
+          <div style="display:flex;gap:14px;font-size:13px;font-weight:700;align-items:center;">
+            <a href="/" style="text-decoration:none;color:#334155;">Storefront</a>
+            <a href="/parent" style="text-decoration:none;color:#334155;">Parent Login</a>
+            <a href="/school" style="text-decoration:none;color:#334155;">School B2B</a>
+            <a href="/ops/login" class="btn btn-dark btn-sm">Ops Login</a>
+          </div>
+        </div>
+
+        <div class="track-hero">
+          <span class="live-pill" style="background:rgba(220,252,231,0.16);color:#86efac;border-color:rgba(134,239,172,0.3);margin-bottom:10px;">
+            <span class="live-dot"></span> Realtime Order Tracker
+          </span>
+          <h1 style="margin:6px 0;font-size:28px;font-weight:900;">Track Your Back2Me Pack Live</h1>
+          <p style="margin:0;color:#cbd5e1;font-size:14px;">Instant updates on payment verification, QR printing, courier dispatch &amp; delivery</p>
+        </div>
+
+        <div class="track-wrap">
+          <div class="panel">
+            {% if reupload_ok %}
+              <div class="alert-ok">New payment screenshot uploaded! Our Order Team has been notified in real time.</div>
+            {% endif %}
+
+            <form method="GET" style="display:flex;gap:8px;flex-wrap:wrap;">
+              <input name="q" value="{{ q }}" required placeholder="Enter Order # (B2M-2026-000001), Mobile #, or Tracking ID" style="flex:1;min-width:220px;">
+              <button class="btn btn-primary" type="submit">Track Live</button>
+            </form>
+
+            {% if q and not orders %}
+              <div class="alert-err" style="margin-top:14px;margin-bottom:0;">No order found matching <b>{{ q }}</b>.</div>
+            {% endif %}
           </div>
 
-          {% if reupload_ok %}
-            <div class="ok">New payment screenshot uploaded! Our Order Team has been notified in real time.</div>
-          {% endif %}
-
-          <form method="GET">
-            <label>Order Number, Mobile Number, or Courier Tracking ID</label>
-            <input name="q" value="{{ q }}" required placeholder="e.g. B2M-2026-000001 or 03001234567">
-            <button class="btn btn-call" type="submit">Track My Order Live</button>
-          </form>
-
-          {% if q and not orders %}
-            <div class="alert" style="margin-top:14px;">No order found matching <b>{{ q }}</b>.</div>
-          {% endif %}
-
           {% for o in orders %}
-          <div class="pack-item" style="margin-top:16px;" data-order-no="{{ o['order_no'] }}">
-            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
-              <b style="font-size:17px;color:#1565c0;">{{ o['order_no'] }}</b>
-              <span class="live-badge">&#9679; Live Tracking</span>
+          <div class="panel" data-order-no="{{ o['order_no'] }}">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+              <div>
+                <div style="font-size:20px;font-weight:900;color:#0a2540;">{{ o['order_no'] }}</div>
+                <div style="font-size:12.5px;color:#64748b;">{{ o['customer_name'] }} &bull; {{ o['city'] }} &bull; {{ o['customer_phone_masked'] }}</div>
+              </div>
+              <span class="live-pill"><span class="live-dot"></span> Live Updates On</span>
             </div>
-            <p style="font-size:13px;color:#444;margin:6px 0;">
-              <b>{{ o['customer_name'] }}</b> ({{ o['city'] }})<br>
-              {{ o['product_type'] }} &times; {{ o['quantity'] }} &bull; <b>Rs. {{ "{:,}".format(o['total_pkr']) }}</b> ({{ o['payment_method'] }})<br>
-              Current Status: <b class="live-status-text">{{ o['status_label'] }}</b>
-              {% if o['estimated_delivery'] %}<br>ETA: <b>{{ o['estimated_delivery'] }}</b>{% endif %}
-            </p>
+
+            <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:12px 14px;font-size:13.5px;margin-bottom:12px;">
+              <b>{{ o['product_type'] }}</b> &times; {{ o['quantity'] }} &bull; <b>Rs. {{ "{:,}".format(o['total_pkr']) }}</b> ({{ o['payment_method'] }})<br>
+              Current Status: <span class="badge b-blue">{{ o['status_label'] }}</span>
+              {% if o['estimated_delivery'] %} &bull; ETA: <b>{{ o['estimated_delivery'] }}</b>{% endif %}
+            </div>
 
             {% set rank_map = {'pending': 0, 'payment_review': 0, 'on_hold': 0, 'confirmed': 1, 'packing': 1, 'ready_to_ship': 2, 'dispatched': 3, 'out_for_delivery': 3, 'delivered': 4} %}
             {% set cur_rank = rank_map.get(o['status'], 0) %}
-            <div class="step-bar">
-              {% for idx, (_, lbl) in [(0, ('pending','Placed')), (1, ('confirmed','Confirmed')), (2, ('ready_to_ship','Packed')), (3, ('dispatched','Dispatched')), (4, ('delivered','Delivered'))] %}
-                <div class="step-item {% if cur_rank >= idx and o['status'] not in ('cancelled','returned','refunded') %}done{% endif %}">{{ lbl }}</div>
+            <div class="stepper">
+              {% for idx, lbl in [(0,'Placed'), (1,'Confirmed'), (2,'Packed'), (3,'Dispatched'), (4,'Delivered')] %}
+                <div class="step-node {% if o['status'] not in ('cancelled','returned','refunded') and cur_rank > idx %}done{% elif o['status'] not in ('cancelled','returned','refunded') and cur_rank == idx %}current{% endif %}">{{ lbl }}</div>
               {% endfor %}
             </div>
 
             {% if o['status'] == 'on_hold' %}
-              <div class="alert" style="margin-top:10px;">
+              <div class="alert-err" style="margin-top:12px;">
                 <b>Action Required (Order On Hold):</b> {{ o['hold_reason'] or 'Please upload a clear payment screenshot.' }}
-                <form method="POST" action="/track/{{ o['order_no'] }}/reupload-receipt" enctype="multipart/form-data" style="margin-top:8px;">
-                  <input type="file" name="payment_screenshot" accept="image/*" required>
-                  <button class="btn btn-call btn-sm" type="submit" style="margin-top:6px;">Re-upload Payment Screenshot</button>
+                <form method="POST" action="/track/{{ o['order_no'] }}/reupload-receipt" enctype="multipart/form-data" style="margin-top:10px;">
+                  <input type="file" name="payment_screenshot" accept="image/*" required style="background:#fff;">
+                  <button class="btn btn-primary btn-sm" type="submit" style="margin-top:8px;">Re-upload Payment Screenshot</button>
                 </form>
               </div>
             {% endif %}
 
             {% if o['courier_tracking'] %}
-              <div class="msg-box" style="font-size:13px;">
-                <b>Courier:</b> {{ o['courier_provider'] }} &mdash; <b>{{ o['courier_tracking'] }}</b>
+              <div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;padding:12px 14px;font-size:13.5px;margin-top:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+                <div>
+                  <div style="font-size:11.5px;font-weight:700;color:#1d4ed8;text-transform:uppercase;">Courier Dispatch</div>
+                  <b>{{ o['courier_provider'] }}</b> &mdash; {{ o['courier_tracking'] }}
+                </div>
                 {% if o['courier_tracking_url'] %}
-                  <br><a href="{{ o['courier_tracking_url'] }}" target="_blank" style="font-weight:700;color:#1565c0;">Track on {{ o['courier_provider'] }} Website &rarr;</a>
+                  <a class="btn btn-primary btn-sm" href="{{ o['courier_tracking_url'] }}" target="_blank">Track on {{ o['courier_provider'] }} &nearr;</a>
                 {% endif %}
               </div>
             {% endif %}
 
             {% if o['assigned_packs'] %}
-              <div style="margin-top:10px;background:#e8f5e9;padding:10px 12px;border-radius:10px;font-size:13px;">
+              <div style="margin-top:12px;background:#f0fdf4;border:1px solid #bbf7d0;padding:12px 14px;border-radius:12px;font-size:13.5px;">
                 <b>Assigned QR Pack(s):</b> {{ o['assigned_packs']|join(', ') }}
                 {% if o['status'] == 'delivered' %}
-                  <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">
+                  <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;">
                     {% for pc in o['assigned_packs'] %}
                       <a class="btn btn-green btn-sm" href="/t/{{ pc }}">Activate {{ pc }} Now &rarr;</a>
                     {% endfor %}
@@ -1592,21 +1662,19 @@ def live_track_order():
               </div>
             {% endif %}
 
-            <h4 style="margin:14px 0 6px;color:#0d47a1;">Order Timeline</h4>
-            <div class="live-timeline">
+            <h4 class="panel-title" style="margin-top:18px;">Order Milestone Timeline</h4>
+            <div class="v-timeline">
               {% for h in o['history']|reverse %}
-                <div class="timeline-item">
+                <div class="v-item">
                   <b>{{ status_labels.get(h['to_status'], h['to_status']) }}</b>
-                  <span style="font-size:11.5px;color:#667;">&bull; {{ h['created_at'] }}</span><br>
-                  {{ h['public_message'] }}
+                  <span style="font-size:11.5px;color:#64748b;">&bull; {{ h['created_at'] }}</span><br>
+                  <span style="color:#334155;">{{ h['public_message'] }}</span>
                 </div>
               {% endfor %}
             </div>
           </div>
           {% endfor %}
-
-          <p class="muted"><a href="/">&larr; Back to Storefront</a></p>
-        </div></div>
+        </div>
 
         <script>
           document.querySelectorAll("[data-order-no]").forEach((card) => {
@@ -1619,7 +1687,7 @@ def live_track_order():
         </script>
         </body></html>
         """,
-        base_css=_base_css,
+        ops_css=OPS_CSS,
         q=q,
         orders=orders_data,
         status_labels=STATUS_LABELS,

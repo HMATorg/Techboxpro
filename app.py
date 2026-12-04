@@ -1040,6 +1040,7 @@ def home():
               <a href="/track">Track Order</a>
               <a href="/parent">Parent Login</a>
               <a href="/school">School B2B</a>
+              <a href="/ops/login" style="border:1.5px solid #cbd5e1;padding:6px 11px;border-radius:9px;color:#0a2540;">Ops Portal</a>
               <a class="nav-cta" href="#order-now">Order Now</a>
             </div>
           </div>
@@ -1548,6 +1549,7 @@ def school_portal():
                 <div>
                   <h1 style="margin:0;color:#1565c0;">{{ school['school_name'] }}</h1>
                   <span style="font-size:13px;color:#666;">Back2Me School Lost &amp; Found Reception Portal (Code: <b>{{ school['school_code'] }}</b>)</span>
+                  <span style="display:inline-flex;align-items:center;gap:6px;background:#dcfce7;color:#166534;padding:3px 10px;border-radius:999px;font-size:11.5px;font-weight:700;margin-left:8px;">&#9679; Live Desk Active</span>
                 </div>
                 <a class="btn btn-dark btn-sm" href="/school/logout">Logout</a>
               </div>
@@ -1652,7 +1654,31 @@ def school_portal():
                   </tbody>
                 </table>
               </div>
-            </div></div></body></html>
+            </div></div>
+            <script>
+              (function connectSchoolSSE() {
+                const es = new EventSource("/sse/school");
+                function pop(msg) {
+                  const box = document.createElement("div");
+                  box.style.cssText = "position:fixed;bottom:16px;right:16px;background:#0a2540;color:#fff;padding:12px 16px;border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,0.25);z-index:999;font-size:13px;border-left:4px solid #ffca28;";
+                  box.innerHTML = msg + ' <button onclick="location.reload()" style="margin-left:8px;background:#ffca28;color:#111;border:none;padding:4px 8px;border-radius:6px;font-weight:700;cursor:pointer;">Refresh</button>';
+                  document.body.appendChild(box);
+                }
+                es.addEventListener("tag.scanned", (e) => {
+                  const d = JSON.parse(e.data).payload;
+                  pop("Student Tag Scanned: <b>" + d.tag_code + "</b>");
+                });
+                es.addEventListener("finder.spot_alert", (e) => {
+                  const d = JSON.parse(e.data).payload;
+                  pop("Lost &amp; Found Alert (" + d.tag_code + "): " + d.spot_label);
+                });
+                es.addEventListener("chat.started", (e) => {
+                  const d = JSON.parse(e.data).payload;
+                  pop("Live Finder Chat started on <b>" + d.tag_code + "</b>");
+                });
+              })();
+            </script>
+            </body></html>
             """,
             base_css=BASE_CSS,
             school=school,
@@ -2107,6 +2133,7 @@ def parent_portal():
                 <div>
                   <h2 style="margin:0;color:#1565c0;">My Back<span style="color:#f9a825;">2</span>Me Packs</h2>
                   <span style="font-size:12px;color:#666;">Manage tags &amp; referral rewards</span>
+                  <span style="display:inline-flex;align-items:center;gap:5px;background:#dcfce7;color:#166534;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;margin-left:6px;">&#9679; Live Alerts On</span>
                 </div>
                 <a class="btn btn-dark btn-sm" href="/parent/logout">Logout</a>
               </div>

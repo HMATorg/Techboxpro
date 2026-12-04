@@ -25,6 +25,8 @@ from flask import (
 )
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from ui import OPS_CSS, render_ops_sidebar
+
 # ---------------------------------------------------------------------------
 # Granular Permission & Role Definitions
 # ---------------------------------------------------------------------------
@@ -478,28 +480,40 @@ def ops_login():
     return render_template_string(
         """
         <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>Back2Me Staff &amp; Order Ops Login</title>{{ base_css|safe }}</head><body>
-        <div class="wrap"><div class="card">
-          <div class="brand">
-            <h1>Back<span>2</span>Me</h1>
-            <div class="tagline">Staff &amp; Order Management Login</div>
+        <title>Back2Me Staff &amp; Order Ops Login</title>{{ ops_css|safe }}
+        <style>
+          body { background: linear-gradient(135deg, #0a2540 0%, #1565c0 100%); min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
+          .login-box { max-width: 430px; width: 100%; background: #fff; border-radius: 20px; padding: 30px; box-shadow: 0 24px 60px rgba(0,0,0,0.3); }
+        </style>
+        </head><body>
+        <div class="login-box">
+          <div style="text-align:center;margin-bottom:20px;">
+            <div style="display:inline-flex;align-items:center;gap:8px;font-size:26px;font-weight:900;color:#0a2540;">
+              <span style="width:36px;height:36px;border-radius:10px;background:linear-gradient(135deg,#29b6f6,#1565c0);color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:16px;">B2</span>
+              Back<span style="color:#f59e0b;">2</span>Me
+            </div>
+            <div style="margin-top:6px;"><span class="badge b-blue">Staff &amp; Order Operations Console</span></div>
           </div>
-          {% if error %}<div class="alert">{{ error }}</div>{% endif %}
+          {% if error %}<div class="alert-err">{{ error }}</div>{% endif %}
           <form method="POST">
             <label>Staff Email *</label>
             <input name="email" type="email" required placeholder="e.g. orders@back2me.pk" autofocus>
             <label>Password *</label>
             <input name="password" type="password" required placeholder="Enter your password">
-            <button class="btn btn-call" type="submit">Sign In to Ops Console</button>
+            <button class="btn btn-primary btn-block" type="submit" style="margin-top:16px;padding:12px;">Sign In to Ops Console &rarr;</button>
           </form>
-          <p class="muted">
+          <div style="margin-top:16px;padding-top:14px;border-top:1px solid #e2e8f0;font-size:12px;color:#64748b;text-align:center;">
+            Supported Roles: <b>Super Admin</b> &bull; <b>Order Manager</b> &bull; <b>Production</b> &bull; <b>Finance</b>
+          </div>
+          <p style="text-align:center;font-size:12.5px;margin:12px 0 0;">
             <a href="/">&larr; Storefront</a> &bull;
-            <a href="/track">Track Order</a> &bull;
-            <a href="/admin">Legacy Admin</a>
+            <a href="/track">Live Tracker</a> &bull;
+            <a href="/admin">Admin Studio</a>
           </p>
-        </div></div></body></html>
+        </div>
+        </body></html>
         """,
-        base_css=_base_css,
+        ops_css=OPS_CSS,
         error=error,
     )
 
@@ -609,94 +623,105 @@ def ops_staff():
             ).fetchall()
         ]
         staff_list.append(ud)
+    staff = get_current_staff()
     conn.close()
 
     return render_template_string(
         """
         <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>Staff &amp; RBAC Management - Back2Me</title>{{ base_css|safe }}</head><body>
-        <div class="wide-wrap"><div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
-            <div>
-              <h1 style="margin:0;color:#1565c0;">Staff &amp; RBAC Management</h1>
-              <span style="font-size:13px;color:#666;">Manage Order Managers, Production Operators, Finance Auditors &amp; Admins</span>
-            </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <a class="btn btn-call btn-sm" href="/ops/orders">Order Management</a>
-              <a class="btn btn-loc btn-sm" href="/ops/audit">Audit Logs</a>
-              <a class="btn btn-green btn-sm" href="/admin">Admin Studio</a>
-              <a class="btn btn-dark btn-sm" href="/ops/logout">Logout</a>
-            </div>
-          </div>
-
-          {% if message %}<div class="ok" style="margin-top:14px;">{{ message }}</div>{% endif %}
-          {% if error %}<div class="alert" style="margin-top:14px;">{{ error }}</div>{% endif %}
-
-          <div style="margin-top:18px;background:#f8fbff;border:1.5px solid #dce6f5;border-radius:14px;padding:16px;">
-            <h3 style="margin:0 0 10px;color:#0d47a1;">Add New Staff Member</h3>
-            <form method="POST">
-              <input type="hidden" name="action" value="create">
-              <div class="grid-2">
-                <div><label>Full Name *</label><input name="full_name" required placeholder="e.g. Ali Raza"></div>
-                <div><label>Email *</label><input name="email" type="email" required placeholder="e.g. ali@back2me.pk"></div>
-                <div><label>Phone</label><input name="phone" placeholder="e.g. 03001234567"></div>
-                <div><label>Password (min 6 chars) *</label><input name="password" type="password" minlength="6" required></div>
+        <title>Staff &amp; RBAC Management - Back2Me</title>{{ ops_css|safe }}</head><body>
+        <div class="ops-shell">
+          {{ sidebar_html|safe }}
+          <main class="ops-main">
+            <div class="ops-header">
+              <div>
+                <h1 class="ops-title">Staff &amp; RBAC Management</h1>
+                <p class="ops-sub">Assign dedicated Order Managers, Production Operators, Finance Auditors &amp; Super Admins</p>
               </div>
-              <label>Assign Role(s) *</label>
-              <div style="display:flex;gap:12px;flex-wrap:wrap;margin:6px 0 12px;">
-                {% for r in roles %}
-                  <label style="display:flex;align-items:center;gap:6px;margin:0;background:#fff;padding:7px 12px;border:1px solid #d5dce6;border-radius:8px;cursor:pointer;">
-                    <input type="checkbox" name="roles" value="{{ r['key'] }}" style="width:16px;height:16px;margin:0;" {% if r['key']=='order_manager' %}checked{% endif %}>
-                    <span><b>{{ r['display_name'] }}</b></span>
-                  </label>
-                {% endfor %}
-              </div>
-              <button class="btn btn-call btn-sm" type="submit">Create Staff Account</button>
-            </form>
-          </div>
+            </div>
 
-          <h3 style="margin:22px 0 8px;color:#1565c0;">Existing Staff &amp; Role Assignments</h3>
-          <div class="table-wrap">
-            <table>
-              <tr><th>ID</th><th>Staff</th><th>Roles</th><th>Status</th><th>Last Login</th><th>Update</th></tr>
-              {% for s in staff_list %}
-              <tr>
-                <td>#{{ s['id'] }}</td>
-                <td><b>{{ s['full_name'] }}</b><br><span style="font-size:12px;color:#556;">{{ s['email'] }}</span></td>
-                <td>
-                  {% for rk in s['role_keys'] %}
-                    <span class="badge b-Paid">{{ rk }}</span>
-                  {% endfor %}
-                </td>
-                <td>
-                  {% if s['is_active'] %}<span class="badge b-active">Active</span>{% else %}<span class="badge b-disabled">Disabled</span>{% endif %}
-                </td>
-                <td style="font-size:12px;color:#556;">{{ s['last_login_at'] or 'Never' }}</td>
-                <td>
-                  <form method="POST" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-                    <input type="hidden" name="action" value="update_roles">
-                    <input type="hidden" name="staff_id" value="{{ s['id'] }}">
-                    {% for r in roles %}
-                      <label style="display:inline-flex;align-items:center;gap:4px;margin:0;font-size:11.5px;">
-                        <input type="checkbox" name="roles" value="{{ r['key'] }}" style="width:14px;height:14px;margin:0;" {% if r['key'] in s['role_keys'] %}checked{% endif %}>
-                        {{ r['key'] }}
-                      </label>
-                    {% endfor %}
-                    <select name="is_active" style="width:auto;padding:4px 6px;font-size:12px;">
-                      <option value="1" {% if s['is_active'] %}selected{% endif %}>Active</option>
-                      <option value="0" {% if not s['is_active'] %}selected{% endif %}>Disabled</option>
-                    </select>
-                    <input name="new_password" type="password" placeholder="Reset pw" style="width:95px;padding:4px 6px;font-size:12px;">
-                    <button class="btn btn-dark btn-sm" type="submit">Save</button>
-                  </form>
-                </td>
-              </tr>
+            {% if message %}<div class="alert-ok">{{ message }}</div>{% endif %}
+            {% if error %}<div class="alert-err">{{ error }}</div>{% endif %}
+
+            <div class="kpi-grid">
+              {% for r in roles %}
+              <div class="kpi-card kpi-accent-blue">
+                <div style="font-weight:800;font-size:15px;color:#0a2540;">{{ r['display_name'] }}</div>
+                <div style="font-size:12px;color:#64748b;margin-top:4px;line-height:1.45;">{{ r['description'] }}</div>
+              </div>
               {% endfor %}
-            </table>
-          </div>
-        </div></div></body></html>
+            </div>
+
+            <div class="panel">
+              <h3 class="panel-title">Add New Staff Member</h3>
+              <form method="POST">
+                <input type="hidden" name="action" value="create">
+                <div class="grid-2">
+                  <div><label>Full Name *</label><input name="full_name" required placeholder="e.g. Ali Raza"></div>
+                  <div><label>Email *</label><input name="email" type="email" required placeholder="e.g. ali@back2me.pk"></div>
+                  <div><label>Phone</label><input name="phone" placeholder="e.g. 03001234567"></div>
+                  <div><label>Password (min 6 chars) *</label><input name="password" type="password" minlength="6" required></div>
+                </div>
+                <label>Assign Role(s) *</label>
+                <div style="display:flex;gap:10px;flex-wrap:wrap;margin:8px 0 14px;">
+                  {% for r in roles %}
+                    <label style="display:inline-flex;align-items:center;gap:6px;margin:0;background:#f8fafc;padding:8px 12px;border:1.5px solid #cbd5e1;border-radius:10px;cursor:pointer;">
+                      <input type="checkbox" name="roles" value="{{ r['key'] }}" style="width:16px;height:16px;margin:0;" {% if r['key']=='order_manager' %}checked{% endif %}>
+                      <span><b>{{ r['display_name'] }}</b></span>
+                    </label>
+                  {% endfor %}
+                </div>
+                <button class="btn btn-primary btn-sm" type="submit">+ Create Staff Account</button>
+              </form>
+            </div>
+
+            <div class="panel">
+              <h3 class="panel-title">Staff Directory &amp; Role Assignments</h3>
+              <div class="table-wrap">
+                <table>
+                  <tr><th>ID</th><th>Staff</th><th>Roles</th><th>Status</th><th>Last Login</th><th>Manage Roles &amp; Access</th></tr>
+                  {% for s in staff_list %}
+                  <tr>
+                    <td>#{{ s['id'] }}</td>
+                    <td><b>{{ s['full_name'] }}</b><br><span style="font-size:12px;color:#64748b;">{{ s['email'] }}</span></td>
+                    <td>
+                      {% for rk in s['role_keys'] %}
+                        <span class="badge b-blue">{{ rk }}</span>
+                      {% endfor %}
+                    </td>
+                    <td>
+                      {% if s['is_active'] %}<span class="badge b-green">Active</span>{% else %}<span class="badge b-red">Disabled</span>{% endif %}
+                    </td>
+                    <td style="font-size:12px;color:#64748b;">{{ s['last_login_at'] or 'Never' }}</td>
+                    <td>
+                      <form method="POST" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                        <input type="hidden" name="action" value="update_roles">
+                        <input type="hidden" name="staff_id" value="{{ s['id'] }}">
+                        {% for r in roles %}
+                          <label style="display:inline-flex;align-items:center;gap:4px;margin:0;font-size:11.5px;">
+                            <input type="checkbox" name="roles" value="{{ r['key'] }}" style="width:14px;height:14px;margin:0;" {% if r['key'] in s['role_keys'] %}checked{% endif %}>
+                            {{ r['key'] }}
+                          </label>
+                        {% endfor %}
+                        <select name="is_active" style="width:auto;padding:5px 8px;font-size:12px;">
+                          <option value="1" {% if s['is_active'] %}selected{% endif %}>Active</option>
+                          <option value="0" {% if not s['is_active'] %}selected{% endif %}>Disabled</option>
+                        </select>
+                        <input name="new_password" type="password" placeholder="Reset pw" style="width:95px;padding:5px 8px;font-size:12px;">
+                        <button class="btn btn-dark btn-sm" type="submit">Save</button>
+                      </form>
+                    </td>
+                  </tr>
+                  {% endfor %}
+                </table>
+              </div>
+            </div>
+          </main>
+        </div>
+        </body></html>
         """,
-        base_css=_base_css,
+        ops_css=OPS_CSS,
+        sidebar_html=render_ops_sidebar(staff, "staff"),
         roles=roles,
         staff_list=staff_list,
         message=message,
@@ -720,45 +745,44 @@ def ops_audit():
     return render_template_string(
         """
         <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>Audit Logs - Back2Me</title>{{ base_css|safe }}</head><body>
-        <div class="wide-wrap"><div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
-            <div>
-              <h1 style="margin:0;color:#1565c0;">Immutable Audit Trail</h1>
-              <span style="font-size:13px;color:#666;">Every staff login, payment verification, pack assignment &amp; status transition</span>
+        <title>Audit Trail - Back2Me</title>{{ ops_css|safe }}</head><body>
+        <div class="ops-shell">
+          {{ sidebar_html|safe }}
+          <main class="ops-main">
+            <div class="ops-header">
+              <div>
+                <h1 class="ops-title">Immutable Audit Trail</h1>
+                <p class="ops-sub">Every staff sign-in, payment verification, QR pack assignment &amp; order state transition</p>
+              </div>
             </div>
-            <div style="display:flex;gap:8px;">
-              <a class="btn btn-call btn-sm" href="/ops/orders">Order Management</a>
-              {% if 'rbac:manage_staff' in staff['permissions'] %}
-                <a class="btn btn-green btn-sm" href="/ops/staff">Staff RBAC</a>
-              {% endif %}
-              <a class="btn btn-dark btn-sm" href="/ops/logout">Logout</a>
+            <div class="panel">
+              <div class="table-wrap">
+                <table>
+                  <tr><th>Timestamp</th><th>Actor</th><th>Action</th><th>Resource</th><th>Change Payload</th><th>IP</th></tr>
+                  {% for l in logs %}
+                  <tr>
+                    <td style="white-space:nowrap;font-size:12px;color:#64748b;">{{ l['created_at'] }}</td>
+                    <td style="font-size:12px;"><b>{{ l['actor_email'] }}</b><br><span class="badge b-blue">{{ l['actor_roles'] }}</span></td>
+                    <td><code style="font-size:12px;background:#f1f5f9;padding:2px 6px;border-radius:6px;">{{ l['action'] }}</code></td>
+                    <td style="font-size:12px;font-weight:600;">{{ l['resource_type'] }} #{{ l['resource_id'] }}</td>
+                    <td style="font-size:11.5px;max-width:360px;word-break:break-word;color:#334155;">
+                      {% if l['after_json'] %}{{ l['after_json'] }}{% endif %}
+                    </td>
+                    <td style="font-size:12px;color:#64748b;">{{ l['ip_address'] }}</td>
+                  </tr>
+                  {% else %}
+                  <tr><td colspan="6" style="text-align:center;color:#64748b;padding:28px;">No audit entries yet.</td></tr>
+                  {% endfor %}
+                </table>
+              </div>
             </div>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <tr><th>Time</th><th>Actor</th><th>Action</th><th>Resource</th><th>Details</th><th>IP</th></tr>
-              {% for l in logs %}
-              <tr>
-                <td style="white-space:nowrap;font-size:12px;">{{ l['created_at'] }}</td>
-                <td style="font-size:12px;"><b>{{ l['actor_email'] }}</b><br><span class="badge b-Paid">{{ l['actor_roles'] }}</span></td>
-                <td><code style="font-size:12px;">{{ l['action'] }}</code></td>
-                <td style="font-size:12px;">{{ l['resource_type'] }} #{{ l['resource_id'] }}</td>
-                <td style="font-size:11.5px;max-width:360px;word-break:break-word;">
-                  {% if l['after_json'] %}{{ l['after_json'] }}{% endif %}
-                </td>
-                <td style="font-size:12px;">{{ l['ip_address'] }}</td>
-              </tr>
-              {% else %}
-              <tr><td colspan="6" style="text-align:center;color:#666;">No audit entries yet.</td></tr>
-              {% endfor %}
-            </table>
-          </div>
-        </div></div></body></html>
+          </main>
+        </div>
+        </body></html>
         """,
-        base_css=_base_css,
+        ops_css=OPS_CSS,
+        sidebar_html=render_ops_sidebar(staff, "audit"),
         logs=logs,
-        staff=staff,
     )
 
 

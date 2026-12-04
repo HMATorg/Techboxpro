@@ -248,6 +248,13 @@ def chat_room(session_token: str):
           </div>
 
           {% if sess['status'] == 'open' %}
+          {% if not is_parent %}
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+            <button type="button" class="spot-btn" style="width:auto;padding:5px 10px;" onclick="sendPayload({body:'I left the item at School Reception.'})">Left at Reception</button>
+            <button type="button" class="spot-btn" style="width:auto;padding:5px 10px;" onclick="sendPayload({body:'I am waiting near the Main Gate.'})">At Main Gate</button>
+            <button type="button" class="spot-btn" style="width:auto;padding:5px 10px;" onclick="sendPayload({body:'Item is safe with me. When can you pick it up?'})">Safe With Me</button>
+          </div>
+          {% endif %}
           <form id="chatForm" style="display:flex;flex-direction:column;gap:8px;">
             <textarea id="msgBody" rows="2" required placeholder="Type a live message..."></textarea>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
