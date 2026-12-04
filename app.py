@@ -1,4 +1,5 @@
 import csv
+import hmac
 import io
 import json
 import math
@@ -33,6 +34,10 @@ from reportlab.pdfgen import canvas
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
+
+from oms import generate_order_no, init_oms, oms_bp, record_new_order_oms
+from rbac import init_rbac, login_limiter, rbac_bp, require_permission
+from realtime import broker
 
 app = Flask(__name__)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
@@ -853,7 +858,7 @@ def health_check():
         conn = get_db()
         conn.execute("SELECT 1").fetchone()
         conn.close()
-        return jsonify({"status": "ok"}), 200
+        return jsonify({"status": "ok", "realtime_backend": broker.backend_name}), 200
     except Exception as exc:
         return jsonify({"status": "error", "detail": str(exc)}), 500
 
@@ -945,25 +950,22 @@ def home():
                         (promo_input,),
                     ).fetchone()
                     if promo:
-                        discount_pkr = min(subtotal - 100, promo["discount_pkr"])
-                        applied_code = promo["code"]
-                        referrer_tag = promo["referrer_tag_code"]
-                        conn.execute(
-                            "UPDATE promo_codes SET times_used = times_used + 1 WHERE id = ?", (promo["id"],)
+                        cur_p = conn.execute(
+                            "UPDATE promo_codes SET times_used = times_used + 1 WHERE id = ? AND times_used < max_uses",
+                            (promo["id"],),
                         )
-                        if referrer_tag:
-                            conn.execute(
-                                "UPDATE tags SET referral_credits = COALESCE(referral_credits, 0) + 50 WHERE tag_code = ?",
-                                (referrer_tag,),
-                            )
+                        if cur_p.rowcount == 1:
+                            discount_pkr = min(subtotal - 100, promo["discount_pkr"])
+                            applied_code = promo["code"]
+                            referrer_tag = promo["referrer_tag_code"]
 
                 total_pkr = max(100, subtotal - discount_pkr)
-                order_no = f"ORD-{random.randint(1000, 9999)}"
-                conn.execute(
+                order_no = generate_order_no(conn)
+                cur_ord = conn.execute(
                     """
                     INSERT INTO website_orders
                     (order_no, customer_name, customer_phone, city, delivery_address, product_type, quantity, promo_code, discount_pkr, total_pkr, payment_method, screenshot_file, order_status, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
                     """,
                     (
                         order_no,
@@ -981,7 +983,17 @@ def home():
                         datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     ),
                 )
+                order_id = cur_ord.lastrowid
                 conn.commit()
+                record_new_order_oms(
+                    conn,
+                    order_id=order_id,
+                    order_no=order_no,
+                    payment_method=payment_method,
+                    total_pkr=total_pkr,
+                    screenshot_file=saved_filename,
+                    referrer_tag_code=referrer_tag,
+                )
 
                 ref_note = f"\nReferral Used: {applied_code} (+Rs. 50 credit to {referrer_tag})" if referrer_tag else ""
                 send_telegram_alert(
@@ -1413,95 +1425,8 @@ def home():
 
 
 # ==========================================
-# 6. CUSTOMER LIVE ORDER TRACKING PAGE (/track)
+# 6. CUSTOMER LIVE ORDER TRACKING PAGE (/track -> registered via oms_bp)
 # ==========================================
-@app.route("/track")
-def track_order():
-    q = request.args.get("q", "").strip()
-    orders = []
-    conn = get_db()
-    settings = get_store_settings(conn)
-
-    if q:
-        norm = format_wa_number(q)
-        all_orders = conn.execute("SELECT * FROM website_orders ORDER BY id DESC").fetchall()
-        for o in all_orders:
-            if o["order_no"].upper() == q.upper() or (norm and format_wa_number(o["customer_phone"]) == norm):
-                orders.append(dict(o))
-    conn.close()
-
-    support_wa = format_wa_number(settings.get("support_whatsapp") or settings.get("easypaisa_number") or "")
-
-    return render_template_string(
-        """
-        <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>Track Order - Back2Me</title>{{ base_css|safe }}</head><body>
-        <div class="wrap"><div class="card">
-          <div class="brand">
-            <h1>Back<span>2</span>Me</h1>
-            <div class="tagline">Live Order &amp; Delivery Tracking</div>
-          </div>
-
-          <form method="GET">
-            <label>Enter Order ID (e.g. ORD-1234) or Mobile Number *</label>
-            <input name="q" value="{{ q }}" required placeholder="e.g. ORD-1234 or 03001234567" autofocus>
-            <button class="btn btn-call" type="submit">Track My Order</button>
-          </form>
-
-          {% if q %}
-            <div style="margin-top:18px;">
-              {% for o in orders %}
-                {% set st = o['order_status'] %}
-                <div class="pack-item">
-                  <div style="display:flex;justify-content:space-between;align-items:center;">
-                    <b style="font-size:16px;color:#1565c0;">{{ o['order_no'] }}</b>
-                    <span class="badge b-{{ st }}">{{ st }}</span>
-                  </div>
-                  <p style="font-size:13px;color:#444;margin:6px 0;">
-                    Customer: <b>{{ o['customer_name'] }}</b> ({{ o['city'] }})<br>
-                    Product: <b>{{ o['product_type'] }} &times; {{ o['quantity'] }}</b><br>
-                    Total: <b>Rs. {{ "{:,}".format(o['total_pkr']) }}</b> ({{ o['payment_method'] }})
-                  </p>
-
-                  <div class="step-bar">
-                    <div class="step-item done">1. Received</div>
-                    <div class="step-item {% if st in ['Assigned','Packed','Dispatched','Delivered'] %}done{% endif %}">2. Packed</div>
-                    <div class="step-item {% if st in ['Dispatched','Delivered'] %}done{% endif %}">3. Dispatched</div>
-                    <div class="step-item {% if st == 'Delivered' %}done{% endif %}">4. Delivered</div>
-                  </div>
-
-                  {% if o['assigned_tag_code'] %}
-                    <div style="background:#eef5ff;padding:8px 10px;border-radius:8px;font-size:13px;margin-top:6px;">
-                      <b>Assigned Pack Code(s):</b> {{ o['assigned_tag_code'] }}
-                    </div>
-                  {% endif %}
-                  {% if o['courier_tracking'] %}
-                    <div style="background:#fff8e1;padding:8px 10px;border-radius:8px;font-size:13px;margin-top:6px;">
-                      <b>Courier Tracking ID:</b> {{ o['courier_tracking'] }}
-                    </div>
-                  {% endif %}
-
-                  {% if support_wa %}
-                    <a class="btn btn-wa btn-sm" style="display:block;margin-top:10px;" target="_blank"
-                       href="https://wa.me/{{ support_wa }}?text=Assalam-o-Alaikum!%20Regarding%20my%20Back2Me%20Order%20{{ o['order_no'] }}">
-                      WhatsApp Support About This Order
-                    </a>
-                  {% endif %}
-                </div>
-              {% else %}
-                <div class="alert">No order found matching "<b>{{ q }}</b>". Please check your Order ID or mobile number.</div>
-              {% endfor %}
-            </div>
-          {% endif %}
-
-          <p class="muted"><a href="/">&larr; Back to Storefront</a></p>
-        </div></div></body></html>
-        """,
-        base_css=BASE_CSS,
-        q=q,
-        orders=orders,
-        support_wa=support_wa,
-    )
 
 
 # ==========================================
@@ -2391,10 +2316,17 @@ def admin_panel():
     if not session.get("is_admin"):
         error = None
         if request.method == "POST":
-            if request.form.get("passcode") == ADMIN_PASSCODE:
+            rate_key = f"admin_login:{request.remote_addr}"
+            limited, retry_after = login_limiter.is_limited(rate_key)
+            if limited:
+                error = f"Too many login attempts. Wait {retry_after}s."
+            elif hmac.compare_digest(request.form.get("passcode", ""), ADMIN_PASSCODE):
+                login_limiter.reset(rate_key)
                 session["is_admin"] = True
                 return redirect(url_for("admin_panel"))
-            error = "Invalid Admin Passcode."
+            else:
+                login_limiter.record_failure(rate_key)
+                error = "Invalid Admin Passcode."
         return render_template_string(
             """
             <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -2538,6 +2470,8 @@ def admin_panel():
               <span style="font-size:13px;color:#666;">Storefront Orders, School B2B, Brand Media &amp; 4&times;4 cm PDF Studio</span>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <a class="btn btn-call btn-sm" href="/ops/orders">Order Manager (OMS)</a>
+              <a class="btn btn-green btn-sm" href="/ops/staff">Staff RBAC</a>
               <a class="btn btn-call btn-sm" href="/admin/backup-db">Backup DB</a>
               <a class="btn btn-green btn-sm" href="/admin/export-csv">Export CSV</a>
               <a class="btn btn-school btn-sm" href="/school" target="_blank">School Portal</a>
@@ -3437,9 +3371,8 @@ def export_csv():
 # 14. PRINTABLE QR KEYCHAINS & BAG TAGS PDF
 # ==========================================
 @app.route("/admin/keychain-pdf/<tag_code>")
+@require_permission("studio:download_pdf")
 def download_keychain_pdf(tag_code):
-    if not session.get("is_admin"):
-        return redirect(url_for("admin_panel"))
 
     conn = get_db()
     tag = conn.execute("SELECT * FROM tags WHERE tag_code = ?", (tag_code,)).fetchone()
@@ -3582,9 +3515,8 @@ def download_keychain_pdf(tag_code):
 # 15. 20-STICKER ECONOMY A4 PDF (2 PACKS ON 1 SHEET)
 # ==========================================
 @app.route("/admin/economy-pdf")
+@require_permission("studio:download_pdf")
 def download_economy_pdf():
-    if not session.get("is_admin"):
-        return redirect(url_for("admin_panel"))
 
     p1 = request.args.get("p1", "").strip()
     p2 = request.args.get("p2", "").strip()
@@ -3664,9 +3596,8 @@ def download_economy_pdf():
 # 16. SINGLE-PACK STICKERS A4 PDF (MATCHING YOUR RETAIL BOX DESIGN)
 # ==========================================
 @app.route("/admin/pack-pdf/<tag_code>")
+@require_permission("studio:download_pdf")
 def download_pack_pdf(tag_code):
-    if not session.get("is_admin"):
-        return redirect(url_for("admin_panel"))
 
     conn = get_db()
     tag = conn.execute("SELECT * FROM tags WHERE tag_code = ?", (tag_code,)).fetchone()
@@ -3847,13 +3778,26 @@ def admin_logout():
 
 
 init_db()
+init_rbac(get_db, BASE_CSS)
+init_oms(
+    get_db_fn=get_db,
+    base_css=BASE_CSS,
+    upload_dir=UPLOAD_DIR,
+    allowed_file_fn=allowed_file,
+    format_wa_fn=format_wa_number,
+    get_base_url_fn=get_base_url,
+    send_telegram_fn=send_telegram_alert,
+)
+app.register_blueprint(rbac_bp)
+app.register_blueprint(oms_bp)
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     debug = os.environ.get("FLASK_DEBUG", "false").lower() == "true"
-    print(f"Back2Me Storefront: http://127.0.0.1:{port}/")
-    print(f"Track Order:        http://127.0.0.1:{port}/track")
-    print(f"Parent Portal:      http://127.0.0.1:{port}/parent")
-    print(f"School B2B Portal:  http://127.0.0.1:{port}/school")
-    print(f"Admin Dashboard:    http://127.0.0.1:{port}/admin")
+    print(f"Back2Me Storefront:    http://127.0.0.1:{port}/")
+    print(f"Live Order Tracking:   http://127.0.0.1:{port}/track")
+    print(f"Order Ops / RBAC:      http://127.0.0.1:{port}/ops/login")
+    print(f"Parent Portal:         http://127.0.0.1:{port}/parent")
+    print(f"School B2B Portal:     http://127.0.0.1:{port}/school")
+    print(f"Admin Dashboard:       http://127.0.0.1:{port}/admin")
     app.run(host="0.0.0.0", port=port, debug=debug)
